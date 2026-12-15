@@ -1,0 +1,56 @@
+version: 1
+name: procure-to-pay-3way
+ttl: 168h
+
+key:
+  header: X-Hook-Correlation-Key
+  normalize:
+    - trim
+    - upper
+    - strip_prefix: "PO-"
+    - strip_leading_zeros
+
+slots:
+  po:
+    required: true
+    cardinality: one
+    on_conflict: replace
+    key_expr: $.order_id
+    match: $.hook_type == "cxml.order"
+
+  asn:
+    required: true
+    cardinality: many
+    max_items: 16
+    ready_when: "sum($slots.asn[*].total_qty) >= $slots.po.total_qty"
+    sla_after:
+      anchor: po
+      timeout: 72h
+      action: emit_alert
+    key_expr: $.prf01_po_number
+    match: $.transaction_set == "856"
+
+  invoice:
+    required: true
+    cardinality: one
+    on_conflict: replace
+    key_expr: $.buyer_order_ref
+    match: $.schema_type == "zugferd"
+
+quorum: "po && asn && invoice"
+
+reconcile:
+  - id: total_amount_match
+    description: Invoice grand total within $0.05 of PO total
+    check: 'abs(dec_sub($.invoice.grand_total, $.po.total_amount)) <= "0.05"'
+    severity: discrepancy
+  - id: billed_qty_covered_by_asn
+    description: Invoice billed quantity covered by cumulative ASN shipments
+    check: "$.invoice.total_qty <= sum($.asn[*].total_qty)"
+    severity: discrepancy
+
+emit:
+  target_url: https://api.spoolhook.dev/v1/in/q_erp_autopost
+  exception_url: https://api.spoolhook.dev/v1/in/q_ap_exceptions
+  on_late_arrival: emit_exception
+  tombstone_ttl: 168h

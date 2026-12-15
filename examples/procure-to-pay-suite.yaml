@@ -1,0 +1,56 @@
+barrier_file: procure-to-pay-3way.yaml
+steps:
+  - at: 0s
+    op: ingest
+    headers:
+      X-Hook-Hop-Count: "2"
+      X-Hook-Dedupe-Key: "cxml-4821"
+    body:
+      hook_type: "cxml.order"
+      order_id: "PO-004821"
+      total_amount: "1250.00"
+      total_qty: 100
+    expect:
+      status: accepted
+      emitted: 0
+
+  - at: 18h
+    op: ingest
+    slot: asn
+    headers:
+      X-Hook-Hop-Count: "1"
+    body:
+      prf01_po_number: "004821"
+      shipment: "S1"
+      total_qty: 60
+    expect:
+      status: accepted
+      emitted: 0
+
+  - at: 24h
+    op: ingest
+    headers:
+      X-Hook-Hop-Count: "1"
+    body:
+      schema_type: "zugferd"
+      buyer_order_ref: "po-4821"
+      grand_total: "1250.03"
+      total_qty: 100
+    expect:
+      status: accepted
+      emitted: 0
+
+  - at: 26h
+    op: ingest
+    slot: asn
+    headers:
+      X-Hook-Hop-Count: "2"
+    body:
+      prf01_po_number: "4821"
+      shipment: "S2"
+      total_qty: 40
+    expect:
+      status: quorum_emitted
+      outcome: matched
+      emitted: 1
+      emit_outcome: matched

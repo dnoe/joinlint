@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.dnoe/joinlint",
+  "title": "JoinLint (Cross-Protocol Webhook Barrier)",
+  "description": "Zero-float cross-protocol webhook barrier validator, virtual-clock timeline simulator & MCP server.",
+  "version": "0.1.0",
+  "websiteUrl": "https://joinhook.dev",
+  "repository": {
+    "url": "https://github.com/dnoe/joinlint",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/dnoe/joinlint:0.1.0",
+      "runtimeHint": "docker",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

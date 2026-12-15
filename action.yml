@@ -1,0 +1,51 @@
+name: "JoinHook Barrier Linter & Timeline Simulator (joinlint)"
+author: "Dan Noé (isomerica labs)"
+description: "100% offline CI validator and virtual-clock timeline simulator for JoinHook cross-protocol webhook barrier specs."
+
+branding:
+  icon: "layers"
+  color: "orange"
+
+inputs:
+  files:
+    description: "Barrier or simulation suite file paths or globs to run."
+    required: true
+  command:
+    description: "Subcommand to run: 'validate' or 'sim'."
+    required: false
+    default: "validate"
+  require-target-url:
+    description: "Require emit.target_url when command is validate."
+    required: false
+    default: "false"
+  extra-args:
+    description: "Additional flags passed to joinlint."
+    required: false
+    default: ""
+  version:
+    description: "Release tag, 'latest', or 'source'."
+    required: false
+    default: "latest"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run joinlint
+      shell: bash
+      env:
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_REQUIRE_TARGET_URL: ${{ inputs.require-target-url }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        BIN="${RUNNER_TEMP:-/tmp}/joinlint"
+        (cd "$ACTION_PATH" && go build -o "$BIN" ./cmd/joinlint)
+        args=("$INPUT_COMMAND")
+        if [ "$INPUT_COMMAND" = "validate" ] && [ "$INPUT_REQUIRE_TARGET_URL" = "true" ]; then
+          args+=("--require-target-url")
+        fi
+        for f in $INPUT_FILES; do
+          "$BIN" "${args[@]}" $INPUT_EXTRA_ARGS "$f"
+        done
