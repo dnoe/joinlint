@@ -10,8 +10,9 @@ import (
 )
 
 const (
-	MaxExprLen  = 512
-	MaxSegments = 16
+	MaxExprLen         = 512
+	MaxSegments        = 16
+	MaxWildcardResults = 4097
 )
 
 var (
@@ -175,6 +176,9 @@ func resolveRoot(name string, sc Scope) (ir.Value, bool) {
 }
 
 func evalWildcardSteps(cur ir.Value, steps []Step, ciFirst bool, stepIdx int, out *[]ir.Value) {
+	if len(*out) >= MaxWildcardResults {
+		return
+	}
 	if stepIdx >= len(steps) {
 		*out = append(*out, cur)
 		return
@@ -199,6 +203,9 @@ func evalWildcardSteps(cur ir.Value, steps []Step, ciFirst bool, stepIdx int, ou
 	case StepWildcard:
 		if cur.Kind == ir.KindArray {
 			for _, elem := range cur.Arr {
+				if len(*out) >= MaxWildcardResults {
+					return
+				}
 				evalWildcardSteps(elem, steps, ciFirst, stepIdx+1, out)
 			}
 		}

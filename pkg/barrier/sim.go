@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -17,30 +18,30 @@ import (
 const BaseSimEpoch int64 = 1797000000
 
 type SimEmission struct {
-	Schema     string            `json:"schema"`
-	TargetURL  string            `json:"target_url"`
-	Outcome    string            `json:"outcome"`
-	EmittedAt  int64             `json:"emitted_at"`
-	Headers    map[string]string `json:"headers"`
-	Payload    json.RawMessage   `json:"payload"`
+	Schema    string            `json:"schema"`
+	TargetURL string            `json:"target_url"`
+	Outcome   string            `json:"outcome"`
+	EmittedAt int64             `json:"emitted_at"`
+	Headers   map[string]string `json:"headers"`
+	Payload   json.RawMessage   `json:"payload"`
 }
 
 type SimStepTrace struct {
-	StepIndex      int             `json:"step_index"`
-	OffsetSec      int64           `json:"offset_sec"`
-	SimTime        int64           `json:"sim_time"`
-	Op             string          `json:"op"`
-	Slot           string          `json:"slot,omitempty"`
-	RawKey         string          `json:"raw_key,omitempty"`
-	NormalizedKey  string          `json:"normalized_key,omitempty"`
-	Status         string          `json:"status"`
-	Deduplicated   bool            `json:"deduplicated,omitempty"`
-	State          string          `json:"state,omitempty"`
-	Outcome        string          `json:"outcome,omitempty"`
-	HaveSlots      []string        `json:"have_slots,omitempty"`
-	MissingSlots   []string        `json:"missing_slots,omitempty"`
-	Emissions      []SimEmission   `json:"emissions,omitempty"`
-	AssertionError string          `json:"assertion_error,omitempty"`
+	StepIndex      int           `json:"step_index"`
+	OffsetSec      int64         `json:"offset_sec"`
+	SimTime        int64         `json:"sim_time"`
+	Op             string        `json:"op"`
+	Slot           string        `json:"slot,omitempty"`
+	RawKey         string        `json:"raw_key,omitempty"`
+	NormalizedKey  string        `json:"normalized_key,omitempty"`
+	Status         string        `json:"status"`
+	Deduplicated   bool          `json:"deduplicated,omitempty"`
+	State          string        `json:"state,omitempty"`
+	Outcome        string        `json:"outcome,omitempty"`
+	HaveSlots      []string      `json:"have_slots,omitempty"`
+	MissingSlots   []string      `json:"missing_slots,omitempty"`
+	Emissions      []SimEmission `json:"emissions,omitempty"`
+	AssertionError string        `json:"assertion_error,omitempty"`
 }
 
 type SimReport struct {
@@ -83,91 +84,124 @@ func NewMemoryEngine(b *CompiledBarrier, barrierID string) *MemoryEngine {
 	}
 }
 
+func (m *MemoryEngine) purgeExpiredTombstones(now int64) {
+	for k, c := range m.instances {
+		if c.State == "closed" && c.TombstoneTo > 0 && c.TombstoneTo <= now {
+			delete(m.instances, k)
+		}
+	}
+}
+
 func (m *MemoryEngine) AdvanceTime(now int64) []SimEmission {
+	m.purgeExpiredTombstones(now)
+	keys := make([]string, 0, len(m.instances))
+	for k := range m.instances {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
 	var emitted []SimEmission
-	for _, c := range m.instances {
-		if c.State == "closed" {
+	for _, k := range keys {
+		c := m.instances[k]
+		if c == nil || c.State == "closed" {
 			continue
 		}
-		// 1. Check hard TTL first or SLA first in chronological order.
-		// Check SLA timers whose deadline <= now.
-		deadlines := ComputeSLADeadlines(m.Barrier, c.FirstSeenAt, c.Meta, c.SLAFired)
-		// Iterate in SlotOrder for deterministic emission ordering.
-		for _, sc := range m.Barrier.Slots {
-			dl, ok := deadlines[sc.Name]
-			if !ok || dl > now || c.State == "closed" {
-				continue
+		for c.State == "open" {
+			deadlines := ComputeSLADeadlines(m.Barrier, c.FirstSeenAt, c.Meta, c.SLAFired)
+			type timerCand struct {
+				deadline int64
+				isTTL    bool
+				slotIdx  int
+				slot     *SlotConfig
 			}
+			var due []timerCand
+			for idx, sc := range m.Barrier.Slots {
+				if dl, ok := deadlines[sc.Name]; ok && dl <= now {
+					due = append(due, timerCand{deadline: dl, slotIdx: idx, slot: sc})
+				}
+			}
+			if c.ExpiresAt <= now {
+				due = append(due, timerCand{deadline: c.ExpiresAt, isTTL: true, slotIdx: len(m.Barrier.Slots)})
+			}
+			if len(due) == 0 {
+				break
+			}
+			// Earliest deadline wins; on equal timestamp, ttl_expired closes before SLA alerts.
+			sort.Slice(due, func(i, j int) bool {
+				if due[i].deadline != due[j].deadline {
+					return due[i].deadline < due[j].deadline
+				}
+				if due[i].isTTL != due[j].isTTL {
+					return due[i].isTTL
+				}
+				return due[i].slotIdx < due[j].slotIdx
+			})
+			ev := due[0]
+			if ev.isTTL {
+				payload, err := m.Barrier.BuildTimeoutEnvelope(
+					m.BarrierID, c.Key, "ttl_expired", "", "close_barrier",
+					true, c.FirstSeenAt, c.ExpiresAt, c.Meta,
+				)
+				if err == nil {
+					emitted = append(emitted, SimEmission{
+						Schema:    "joinhook.timeout/v1",
+						TargetURL: TargetEndpointForOutcome(m.Barrier, "timeout"),
+						Outcome:   "timeout",
+						EmittedAt: c.ExpiresAt,
+						Headers: map[string]string{
+							"X-Hook-Correlation-Key": c.Key,
+							"X-JoinHook-Outcome":     "timeout",
+							"X-Hook-Hop-Count":       strconv.Itoa(MaxItemHop(c.ItemsBySlot) + 1),
+							"X-Hook-Dedupe-Key":      fmt.Sprintf("%s:%s:ttl", m.BarrierID, c.Key),
+							"X-Hook-Ordering-Key":    c.Key,
+						},
+						Payload: json.RawMessage(payload),
+					})
+				}
+				c.State = "closed"
+				c.Outcome = "timeout"
+				c.CompletedAt = c.ExpiresAt
+				c.TombstoneTo = c.ExpiresAt + m.Barrier.Emit.TombstoneSec
+				break
+			}
+			sc := ev.slot
+			dl := ev.deadline
 			c.SLAFired[sc.Name] = true
 			closeNow := sc.SLA.Action == "close_barrier"
 			payload, err := m.Barrier.BuildTimeoutEnvelope(
 				m.BarrierID, c.Key, "sla_timeout", sc.Name, sc.SLA.Action,
 				closeNow, c.FirstSeenAt, dl, c.Meta,
 			)
-			if err != nil {
-				continue
-			}
-			emitted = append(emitted, SimEmission{
-				Schema:    "joinhook.timeout/v1",
-				TargetURL: TargetEndpointForOutcome(m.Barrier, "timeout"),
-				Outcome:   "timeout",
-				EmittedAt: dl,
-				Headers: map[string]string{
-					"X-Hook-Correlation-Key": c.Key,
-					"X-JoinHook-Outcome":     "timeout",
-					"X-Hook-Hop-Count":       strconv.Itoa(MaxItemHop(c.ItemsBySlot) + 1),
-					"X-Hook-Dedupe-Key":      fmt.Sprintf("%s:%s:sla:%s", m.BarrierID, c.Key, sc.Name),
-					"X-Hook-Ordering-Key":    c.Key,
-				},
-				Payload: json.RawMessage(payload),
-			})
-			if closeNow {
-				c.State = "closed"
-				c.Outcome = "timeout"
-				c.CompletedAt = dl
-				c.TombstoneTo = dl + m.Barrier.Emit.TombstoneSec
-			}
-		}
-		if c.State == "closed" {
-			continue
-		}
-		if c.ExpiresAt <= now {
-			payload, err := m.Barrier.BuildTimeoutEnvelope(
-				m.BarrierID, c.Key, "ttl_expired", "", "close_barrier",
-				true, c.FirstSeenAt, c.ExpiresAt, c.Meta,
-			)
 			if err == nil {
 				emitted = append(emitted, SimEmission{
 					Schema:    "joinhook.timeout/v1",
 					TargetURL: TargetEndpointForOutcome(m.Barrier, "timeout"),
 					Outcome:   "timeout",
-					EmittedAt: c.ExpiresAt,
+					EmittedAt: dl,
 					Headers: map[string]string{
 						"X-Hook-Correlation-Key": c.Key,
 						"X-JoinHook-Outcome":     "timeout",
 						"X-Hook-Hop-Count":       strconv.Itoa(MaxItemHop(c.ItemsBySlot) + 1),
-						"X-Hook-Dedupe-Key":      fmt.Sprintf("%s:%s:ttl", m.BarrierID, c.Key),
+						"X-Hook-Dedupe-Key":      fmt.Sprintf("%s:%s:sla:%s", m.BarrierID, c.Key, sc.Name),
 						"X-Hook-Ordering-Key":    c.Key,
 					},
 					Payload: json.RawMessage(payload),
 				})
 			}
-			c.State = "closed"
-			c.Outcome = "timeout"
-			c.CompletedAt = c.ExpiresAt
-			c.TombstoneTo = c.ExpiresAt + m.Barrier.Emit.TombstoneSec
+			if closeNow {
+				c.State = "closed"
+				c.Outcome = "timeout"
+				c.CompletedAt = dl
+				c.TombstoneTo = dl + m.Barrier.Emit.TombstoneSec
+				break
+			}
 		}
 	}
 	return emitted
 }
 
 func (m *MemoryEngine) Ingest(now int64, explicitSlot string, hdrs http.Header, rawBody []byte) (status string, corrKey string, deduped bool, state string, outcome string, emissions []SimEmission, err error) {
-	// Purge expired tombstones before processing.
-	for k, c := range m.instances {
-		if c.State == "closed" && c.TombstoneTo > 0 && c.TombstoneTo <= now {
-			delete(m.instances, k)
-		}
-	}
+	// Purge expired tombstones and advance virtual clock deterministically.
 	emissions = append(emissions, m.AdvanceTime(now)...)
 
 	bodyVal, err := ir.DecodeJSON(rawBody)
@@ -191,6 +225,9 @@ func (m *MemoryEngine) Ingest(now int64, explicitSlot string, hdrs http.Header, 
 	if hdrs != nil {
 		dedupeKey = strings.TrimSpace(hdrs.Get("X-Hook-Dedupe-Key"))
 		if dedupeKey == "" {
+			dedupeKey = strings.TrimSpace(hdrs.Get("X-Webhook-Idempotency-Key"))
+		}
+		if dedupeKey == "" {
 			dedupeKey = strings.TrimSpace(hdrs.Get("Idempotency-Key"))
 		}
 	}
@@ -198,6 +235,7 @@ func (m *MemoryEngine) Ingest(now int64, explicitSlot string, hdrs http.Header, 
 		sum := sha256.Sum256(rawBody)
 		dedupeKey = "sha256:" + hex.EncodeToString(sum[:])
 	}
+	dedupeToken := slot.Name + "|" + dedupeKey
 
 	hop := 0
 	if hdrs != nil {
@@ -209,6 +247,9 @@ func (m *MemoryEngine) Ingest(now int64, explicitSlot string, hdrs http.Header, 
 	}
 
 	c, exists := m.instances[normKey]
+	if exists && c.SeenDedupe[dedupeToken] {
+		return "deduped", normKey, true, c.State, c.Outcome, emissions, nil
+	}
 	if exists && c.State == "closed" {
 		if m.Barrier.Emit.OnLateArrival == "emit_exception" {
 			payload, buildErr := m.Barrier.BuildLateArrivalEnvelope(
@@ -245,15 +286,21 @@ func (m *MemoryEngine) Ingest(now int64, explicitSlot string, hdrs http.Header, 
 			SLAFired:    make(map[string]bool),
 			SeenDedupe:  make(map[string]bool),
 		}
-		m.instances[normKey] = c
 	}
 
-	dedupeToken := slot.Name + "|" + dedupeKey
-	if c.SeenDedupe[dedupeToken] {
-		return "deduped", normKey, true, c.State, c.Outcome, emissions, nil
+	// Stage candidate mutations on cloned maps so eval errors do not mutate stored state.
+	candItemsBySlot := make(map[string][]StoredSlotItem, len(c.ItemsBySlot)+1)
+	for k, v := range c.ItemsBySlot {
+		cp := make([]StoredSlotItem, len(v))
+		copy(cp, v)
+		candItemsBySlot[k] = cp
+	}
+	candMeta := make(map[string]SlotMeta, len(c.Meta)+1)
+	for k, v := range c.Meta {
+		candMeta[k] = v
 	}
 
-	curItems := c.ItemsBySlot[slot.Name]
+	curItems := candItemsBySlot[slot.Name]
 	item := StoredSlotItem{
 		Slot:       slot.Name,
 		ReceivedAt: now,
@@ -271,26 +318,25 @@ func (m *MemoryEngine) Ingest(now int64, explicitSlot string, hdrs http.Header, 
 				return "kept_first", normKey, true, c.State, c.Outcome, emissions, nil
 			default: // replace
 				item.ItemIndex = 0
-				c.ItemsBySlot[slot.Name] = []StoredSlotItem{item}
+				candItemsBySlot[slot.Name] = []StoredSlotItem{item}
 			}
 		} else {
 			item.ItemIndex = 0
-			c.ItemsBySlot[slot.Name] = []StoredSlotItem{item}
+			candItemsBySlot[slot.Name] = []StoredSlotItem{item}
 		}
 	} else {
 		if len(curItems) >= slot.MaxItems {
 			return "slot_full_409", normKey, false, c.State, c.Outcome, emissions, fmt.Errorf("slot %q reached max_items %d", slot.Name, slot.MaxItems)
 		}
 		item.ItemIndex = len(curItems)
-		c.ItemsBySlot[slot.Name] = append(curItems, item)
+		candItemsBySlot[slot.Name] = append(curItems, item)
 	}
-	c.SeenDedupe[dedupeToken] = true
 
 	// Recompute metadata & readiness across all slots (re-evaluating ready_when after arrival).
 	readyMap := make(map[string]bool, len(m.Barrier.Slots))
 	for _, sc := range m.Barrier.Slots {
-		list := c.ItemsBySlot[sc.Name]
-		meta := c.Meta[sc.Name]
+		list := candItemsBySlot[sc.Name]
+		meta := candMeta[sc.Name]
 		meta.Count = len(list)
 		if len(list) > 0 {
 			if meta.FirstAt == 0 {
@@ -298,25 +344,34 @@ func (m *MemoryEngine) Ingest(now int64, explicitSlot string, hdrs http.Header, 
 			}
 			meta.LastAt = list[len(list)-1].ReceivedAt
 		}
-		c.Meta[sc.Name] = meta
+		candMeta[sc.Name] = meta
 	}
-	ec := m.Barrier.BuildEvalScope(c.ItemsBySlot, c.Meta)
+	// Evaluate ready_when in two passes so sibling $meta.<slot>.ready references stay consistent.
+	ec := m.Barrier.BuildEvalScope(candItemsBySlot, candMeta)
 	for _, sc := range m.Barrier.Slots {
-		ready, rErr := m.Barrier.ComputeSlotReady(sc, len(c.ItemsBySlot[sc.Name]), ec)
+		ready, rErr := m.Barrier.ComputeSlotReady(sc, len(candItemsBySlot[sc.Name]), ec)
 		if rErr != nil {
 			return "eval_error", normKey, false, c.State, c.Outcome, emissions, rErr
 		}
-		meta := c.Meta[sc.Name]
+		meta := candMeta[sc.Name]
 		meta.Ready = ready
-		c.Meta[sc.Name] = meta
+		candMeta[sc.Name] = meta
 		readyMap[sc.Name] = ready
 	}
 
-	ec = m.Barrier.BuildEvalScope(c.ItemsBySlot, c.Meta)
+	ec = m.Barrier.BuildEvalScope(candItemsBySlot, candMeta)
 	quorumMet, qErr := m.Barrier.EvaluateQuorum(readyMap, ec)
 	if qErr != nil {
 		return "quorum_error", normKey, false, c.State, c.Outcome, emissions, qErr
 	}
+
+	c.ItemsBySlot = candItemsBySlot
+	c.Meta = candMeta
+	c.SeenDedupe[dedupeToken] = true
+	if !exists {
+		m.instances[normKey] = c
+	}
+
 	if !quorumMet {
 		return "accepted", normKey, false, c.State, c.Outcome, emissions, nil
 	}
@@ -403,8 +458,17 @@ func SimulateTimeline(barrierSpecBytes []byte, timelineBytes []byte, lim Limits)
 		}
 		off := curOffset
 		if atV, ok := stepV.Get("at"); ok {
-			if atV.Kind == ir.KindString && (strings.TrimSpace(atV.Str) == "0" || strings.TrimSpace(atV.Str) == "0s") {
-				off = 0
+			if atV.Kind == ir.KindString {
+				sAt := strings.ToLower(strings.TrimSpace(atV.Str))
+				if sAt == "0" || sAt == "0s" || sAt == "0m" || sAt == "0h" || sAt == "0d" {
+					off = 0
+				} else {
+					parsed, err := parseDurationIR(atV)
+					if err != nil {
+						return SimReport{}, fmt.Errorf("step %d invalid at: %w", i, err)
+					}
+					off = parsed
+				}
 			} else if atV.Kind == ir.KindNumber && atV.Num.String() == "0" {
 				off = 0
 			} else {
@@ -430,7 +494,10 @@ func SimulateTimeline(barrierSpecBytes []byte, timelineBytes []byte, lim Limits)
 			slotName = strings.TrimSpace(sv.Str)
 		}
 		rawKey := ""
-		if kv, ok := stepV.Get("key"); ok && kv.Kind == ir.KindString {
+		if kv, ok := stepV.Get("key"); ok {
+			if kv.Kind != ir.KindString {
+				return SimReport{}, fmt.Errorf("step %d key must be a string", i)
+			}
 			rawKey = kv.Str
 		}
 
@@ -489,8 +556,16 @@ func SimulateTimeline(barrierSpecBytes []byte, timelineBytes []byte, lim Limits)
 			trace.State = cstate
 			trace.Outcome = outc
 			trace.Emissions = ems
-			if err != nil && trace.AssertionError == "" && st != "conflict_409" && st != "slot_full_409" {
-				trace.AssertionError = err.Error()
+			if err != nil {
+				expectedErrStatus := false
+				if expV, ok := stepV.Get("expect"); ok && expV.Kind == ir.KindObject {
+					if sv, hasS := expV.Get("status"); hasS && sv.Kind == ir.KindString && sv.Str == st {
+						expectedErrStatus = true
+					}
+				}
+				if !expectedErrStatus {
+					trace.AssertionError = err.Error()
+				}
 			}
 			if nk != "" {
 				_, have, missing, _, _, _ := eng.Status(nk)
@@ -501,7 +576,10 @@ func SimulateTimeline(barrierSpecBytes []byte, timelineBytes []byte, lim Limits)
 			return SimReport{}, fmt.Errorf("step %d unsupported op %q", i, op)
 		}
 
-		if expV, ok := stepV.Get("expect"); ok && expV.Kind == ir.KindObject {
+		if expV, ok := stepV.Get("expect"); ok {
+			if expV.Kind != ir.KindObject {
+				return SimReport{}, fmt.Errorf("step %d expect must be an object", i)
+			}
 			if assertErr := checkStepExpectation(expV, trace); assertErr != "" {
 				trace.AssertionError = assertErr
 			}
@@ -517,44 +595,60 @@ func SimulateTimeline(barrierSpecBytes []byte, timelineBytes []byte, lim Limits)
 }
 
 func checkStepExpectation(expV ir.Value, trace SimStepTrace) string {
-	if sv, ok := expV.Get("status"); ok && sv.Kind == ir.KindString {
-		if trace.Status != sv.Str {
-			return fmt.Sprintf("expected status %q, got %q", sv.Str, trace.Status)
-		}
-	}
-	if ov, ok := expV.Get("outcome"); ok && ov.Kind == ir.KindString {
-		if trace.Outcome != ov.Str && (len(trace.Emissions) == 0 || trace.Emissions[len(trace.Emissions)-1].Outcome != ov.Str) {
-			return fmt.Sprintf("expected outcome %q, got %q", ov.Str, trace.Outcome)
-		}
-	}
-	if ev, ok := expV.Get("emitted"); ok && ev.Kind == ir.KindNumber {
-		wantN, err := asInt64(ev)
-		if err == nil && int64(len(trace.Emissions)) != wantN {
-			return fmt.Sprintf("expected %d emitted event(s), got %d", wantN, len(trace.Emissions))
-		}
-	}
-	if eo, ok := expV.Get("emit_outcome"); ok && eo.Kind == ir.KindString {
-		matched := false
-		for _, e := range trace.Emissions {
-			if e.Outcome == eo.Str {
-				matched = true
-				break
+	for _, f := range expV.Fields {
+		switch f.Key {
+		case "status":
+			if f.Val.Kind != ir.KindString {
+				return "expect.status must be a string"
 			}
-		}
-		if !matched {
-			return fmt.Sprintf("expected emitted outcome %q", eo.Str)
-		}
-	}
-	if ms, ok := expV.Get("missing_slot"); ok && ms.Kind == ir.KindString {
-		found := false
-		for _, m := range trace.MissingSlots {
-			if m == ms.Str {
-				found = true
-				break
+			if trace.Status != f.Val.Str {
+				return fmt.Sprintf("expected status %q, got %q", f.Val.Str, trace.Status)
 			}
-		}
-		if !found {
-			return fmt.Sprintf("expected missing slot %q, got %v", ms.Str, trace.MissingSlots)
+		case "outcome":
+			if f.Val.Kind != ir.KindString {
+				return "expect.outcome must be a string"
+			}
+			if trace.Outcome != f.Val.Str && (len(trace.Emissions) == 0 || trace.Emissions[len(trace.Emissions)-1].Outcome != f.Val.Str) {
+				return fmt.Sprintf("expected outcome %q, got %q", f.Val.Str, trace.Outcome)
+			}
+		case "emitted":
+			wantN, err := asInt64(f.Val)
+			if err != nil {
+				return "expect.emitted must be an integer"
+			}
+			if int64(len(trace.Emissions)) != wantN {
+				return fmt.Sprintf("expected %d emitted event(s), got %d", wantN, len(trace.Emissions))
+			}
+		case "emit_outcome":
+			if f.Val.Kind != ir.KindString {
+				return "expect.emit_outcome must be a string"
+			}
+			matched := false
+			for _, e := range trace.Emissions {
+				if e.Outcome == f.Val.Str {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return fmt.Sprintf("expected emitted outcome %q", f.Val.Str)
+			}
+		case "missing_slot":
+			if f.Val.Kind != ir.KindString {
+				return "expect.missing_slot must be a string"
+			}
+			found := false
+			for _, m := range trace.MissingSlots {
+				if m == f.Val.Str {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Sprintf("expected missing slot %q, got %v", f.Val.Str, trace.MissingSlots)
+			}
+		default:
+			return fmt.Sprintf("unknown expectation key %q", f.Key)
 		}
 	}
 	return ""

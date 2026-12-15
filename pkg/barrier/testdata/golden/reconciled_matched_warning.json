@@ -1,0 +1,75 @@
+{
+  "schema": "joinhook.reconciled/v1",
+  "target_url": "https://api.spoolhook.dev/v1/in/q_ok",
+  "outcome": "matched",
+  "emitted_at": 1797000020,
+  "headers": {
+    "X-Hook-Correlation-Key": "10",
+    "X-Hook-Dedupe-Key": "bar_golden_01:10:1",
+    "X-Hook-Hop-Count": "1",
+    "X-Hook-Ordering-Key": "10",
+    "X-JoinHook-Outcome": "matched"
+  },
+  "payload": {
+    "schema": "joinhook.reconciled/v1",
+    "barrier_id": "bar_golden_01",
+    "barrier_name": "golden-p2p",
+    "correlation_key": "10",
+    "outcome": "matched",
+    "first_seen_at": 1797000000,
+    "emitted_at": 1797000020,
+    "waited_sec": 20,
+    "reconciliation": {
+      "passed": true,
+      "discrepancy_count": 0,
+      "warning_count": 1,
+      "checks": [
+        {
+          "id": "amt_check",
+          "severity": "discrepancy",
+          "passed": true
+        },
+        {
+          "id": "warn_carrier",
+          "severity": "warning",
+          "passed": false
+        }
+      ]
+    },
+    "slots": {
+      "po": {
+        "received_at": 1797000000,
+        "headers": {
+          "X-Hook-Event": "po.created"
+        },
+        "body": {
+          "kind": "po",
+          "order_id": "PO-0010",
+          "total": "100.00",
+          "qty": 10,
+          "carrier": "FEDEX"
+        }
+      },
+      "asn": [
+        {
+          "received_at": 1797000010,
+          "body": {
+            "kind": "asn",
+            "po": "0010",
+            "qty": 10
+          }
+        }
+      ],
+      "invoice": {
+        "received_at": 1797000020,
+        "body": {
+          "kind": "invoice",
+          "ref": "10",
+          "total": "100.05",
+          "qty": 10
+        }
+      }
+    },
+    "missing_slots": []
+  }
+}

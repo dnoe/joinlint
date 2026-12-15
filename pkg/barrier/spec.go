@@ -3,6 +3,7 @@ package barrier
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -37,25 +38,25 @@ var (
 )
 
 type Limits struct {
-	MaxTTLSec            int64
-	MaxSlots             int
-	AllowMany            bool
-	MaxItemsPerSlot      int
-	AllowReconcile       bool
-	MaxReconcileChecks   int
-	RequireTargetURL     bool
-	AllowPrivateTargets  bool
+	MaxTTLSec           int64
+	MaxSlots            int
+	AllowMany           bool
+	MaxItemsPerSlot     int
+	AllowReconcile      bool
+	MaxReconcileChecks  int
+	RequireTargetURL    bool
+	AllowPrivateTargets bool
 }
 
 func UnlimitedLimits(requireTargetURL bool) Limits {
 	return Limits{
-		MaxTTLSec:          90 * 24 * 3600,
-		MaxSlots:           MaxAbsoluteSlots,
-		AllowMany:          true,
-		MaxItemsPerSlot:    MaxAbsoluteItems,
-		AllowReconcile:     true,
-		MaxReconcileChecks: MaxAbsoluteReconciles,
-		RequireTargetURL:   requireTargetURL,
+		MaxTTLSec:           90 * 24 * 3600,
+		MaxSlots:            MaxAbsoluteSlots,
+		AllowMany:           true,
+		MaxItemsPerSlot:     MaxAbsoluteItems,
+		AllowReconcile:      true,
+		MaxReconcileChecks:  MaxAbsoluteReconciles,
+		RequireTargetURL:    requireTargetURL,
 		AllowPrivateTargets: true,
 	}
 }
@@ -92,10 +93,10 @@ type ReconcileRule struct {
 }
 
 type EmitConfig struct {
-	TargetURL      string `json:"target_url,omitempty"`
-	ExceptionURL   string `json:"exception_url,omitempty"`
-	OnLateArrival  string `json:"on_late_arrival"` // "drop_200" | "emit_exception"
-	TombstoneSec   int64  `json:"tombstone_ttl_sec"`
+	TargetURL     string `json:"target_url,omitempty"`
+	ExceptionURL  string `json:"exception_url,omitempty"`
+	OnLateArrival string `json:"on_late_arrival"` // "drop_200" | "emit_exception"
+	TombstoneSec  int64  `json:"tombstone_ttl_sec"`
 }
 
 type CompiledBarrier struct {
@@ -133,18 +134,23 @@ func ParseDurationSec(raw string) (int64, error) {
 	if err != nil || n <= 0 {
 		return 0, fmt.Errorf("invalid duration %q", raw)
 	}
+	var factor int64
 	switch unit {
 	case 's', 'S':
-		return n, nil
+		factor = 1
 	case 'm', 'M':
-		return n * 60, nil
+		factor = 60
 	case 'h', 'H':
-		return n * 3600, nil
+		factor = 3600
 	case 'd', 'D':
-		return n * 86400, nil
+		factor = 86400
 	default:
 		return 0, fmt.Errorf("unsupported duration unit %q (use s, m, h, d)", raw)
 	}
+	if n > math.MaxInt64/factor {
+		return 0, fmt.Errorf("duration overflow %q", raw)
+	}
+	return n * factor, nil
 }
 
 func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
@@ -192,8 +198,11 @@ func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
 		b.TTLSec = n
 	} else if ttlVal, ok := rootVal.Get("ttl"); ok {
 		n, err := parseDurationIR(ttlVal)
-		if err != nil || n < 60 {
+		if err != nil {
 			return nil, fmt.Errorf("%w: invalid ttl (%v)", ErrInvalidBarrier, err)
+		}
+		if n < 60 {
+			return nil, fmt.Errorf("%w: ttl must be >= 60s (got %ds)", ErrInvalidBarrier, n)
 		}
 		b.TTLSec = n
 	}
@@ -249,6 +258,10 @@ func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
 		if !slotNameRe.MatchString(sname) {
 			return nil, fmt.Errorf("%w: invalid slot name %q", ErrInvalidBarrier, sname)
 		}
+		switch strings.ToLower(sname) {
+		case "true", "false", "null", "and", "or", "not":
+			return nil, fmt.Errorf("%w: reserved keyword cannot be used as slot name %q", ErrInvalidBarrier, sname)
+		}
 		if _, dup := b.SlotMap[sname]; dup {
 			return nil, fmt.Errorf("%w: duplicate slot %q", ErrInvalidBarrier, sname)
 		}
@@ -294,7 +307,8 @@ func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
 			b.QuorumSrc = qStr
 			b.QuorumProg = prog
 		}
-	} else {
+	}
+	if b.QuorumMode == "all_required" {
 		hasReq := false
 		for _, sc := range b.Slots {
 			if sc.Required {
@@ -352,7 +366,10 @@ func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
 				sev = sevV.Str
 			}
 			var desc string
-			if dV, ok := item.Get("description"); ok && dV.Kind == ir.KindString {
+			if dV, ok := item.Get("description"); ok {
+				if dV.Kind != ir.KindString {
+					return nil, fmt.Errorf("%w: reconcile[%s].description must be string", ErrInvalidBarrier, idStr)
+				}
 				desc = strings.TrimSpace(dV.Str)
 			}
 			b.Reconcile = append(b.Reconcile, ReconcileRule{
@@ -377,10 +394,16 @@ func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
 		if emitVal.Kind != ir.KindObject {
 			return nil, fmt.Errorf("%w: emit must be an object", ErrInvalidBarrier)
 		}
-		if tv, ok := emitVal.Get("target_url"); ok && tv.Kind == ir.KindString {
+		if tv, ok := emitVal.Get("target_url"); ok {
+			if tv.Kind != ir.KindString {
+				return nil, fmt.Errorf("%w: emit.target_url must be string", ErrInvalidBarrier)
+			}
 			b.Emit.TargetURL = strings.TrimSpace(tv.Str)
 		}
-		if ev, ok := emitVal.Get("exception_url"); ok && ev.Kind == ir.KindString {
+		if ev, ok := emitVal.Get("exception_url"); ok {
+			if ev.Kind != ir.KindString {
+				return nil, fmt.Errorf("%w: emit.exception_url must be string", ErrInvalidBarrier)
+			}
 			b.Emit.ExceptionURL = strings.TrimSpace(ev.Str)
 		}
 		if lv, ok := emitVal.Get("on_late_arrival"); ok {
@@ -397,8 +420,11 @@ func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
 			b.Emit.TombstoneSec = n
 		} else if ttv, ok := emitVal.Get("tombstone_ttl"); ok {
 			n, err := parseDurationIR(ttv)
-			if err != nil || n < 60 || n > MaxTombstoneSec {
+			if err != nil {
 				return nil, fmt.Errorf("%w: invalid tombstone_ttl (%v)", ErrInvalidBarrier, err)
+			}
+			if n < 60 || n > MaxTombstoneSec {
+				return nil, fmt.Errorf("%w: tombstone_ttl must be 60..%ds (got %ds)", ErrInvalidBarrier, MaxTombstoneSec, n)
 			}
 			b.Emit.TombstoneSec = n
 		}
@@ -467,9 +493,10 @@ func compileSlot(name string, obj ir.Value, barrierTTL int64, lim Limits) (*Slot
 			sc.MinItems = int(n)
 		}
 	} else {
-		if _, hasMax := obj.Get("max_items"); hasMax {
-			if mv, _ := obj.Get("max_items"); mv.Kind == ir.KindNumber && mv.Num.String() != "1" {
-				return nil, fmt.Errorf("%w: slot %q max_items > 1 requires cardinality: many", ErrInvalidBarrier, name)
+		if mv, hasMax := obj.Get("max_items"); hasMax {
+			n, err := asInt64(mv)
+			if err != nil || n != 1 {
+				return nil, fmt.Errorf("%w: slot %q max_items must be 1 for cardinality=one (got %v)", ErrInvalidBarrier, name, mv.Num)
 			}
 		}
 		if ocv, ok := obj.Get("on_conflict"); ok {
@@ -485,11 +512,7 @@ func compileSlot(name string, obj ir.Value, barrierTTL int64, lim Limits) (*Slot
 		}
 		switch av.Str {
 		case "", "none", "bearer", "hmac_hook", "hmac_stripe", "hmac_github", "hmac_shopify":
-			if av.Str == "none" {
-				sc.InboundAuth = ""
-			} else {
-				sc.InboundAuth = av.Str
-			}
+			sc.InboundAuth = av.Str
 		default:
 			return nil, fmt.Errorf("%w: slot %q unsupported inbound_auth %q", ErrInvalidBarrier, name, av.Str)
 		}

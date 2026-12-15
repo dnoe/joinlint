@@ -8,10 +8,10 @@ import (
 )
 
 const (
-	MaxSteps     = 16
-	MaxKeyBytes  = 256
-	MaxArgBytes  = 256
-	MaxRegexLen  = 256
+	MaxSteps    = 16
+	MaxKeyBytes = 256
+	MaxArgBytes = 256
+	MaxRegexLen = 256
 )
 
 var (

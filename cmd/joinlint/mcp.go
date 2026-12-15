@@ -74,6 +74,14 @@ func serveMCP(r io.Reader, w io.Writer) error {
 			})
 			continue
 		}
+		if !isValidJSONRPCID(idTrimmed) {
+			_ = enc.Encode(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &rpcError{Code: -32600, Message: "invalid request: id must be string or number"},
+			})
+			continue
+		}
 		if req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
 			_ = enc.Encode(rpcResponse{
 				JSONRPC: "2.0",
@@ -169,13 +177,43 @@ func handleMCPRequest(req rpcRequest) rpcResponse {
 	}
 }
 
+func isValidJSONRPCID(id []byte) bool {
+	if len(id) == 0 {
+		return false
+	}
+	if id[0] == '"' {
+		var s string
+		return json.Unmarshal(id, &s) == nil
+	}
+	if id[0] == '-' || (id[0] >= '0' && id[0] <= '9') {
+		var n json.Number
+		dec := json.NewDecoder(bytes.NewReader(id))
+		dec.UseNumber()
+		if err := dec.Decode(&n); err != nil {
+			return false
+		}
+		return dec.More() == false && n.String() != ""
+	}
+	return false
+}
+
 func dispatchMCPTool(name string, args map[string]json.RawMessage) (string, bool) {
 	switch name {
 	case "joinlint_validate":
+		rawBarrier, ok := args["barrier"]
+		if !ok {
+			return "missing required argument: barrier", true
+		}
 		var barrierSrc string
+		if err := json.Unmarshal(rawBarrier, &barrierSrc); err != nil {
+			return fmt.Sprintf("invalid barrier argument: %v", err), true
+		}
 		var reqTarget bool
-		_ = json.Unmarshal(args["barrier"], &barrierSrc)
-		_ = json.Unmarshal(args["require_target_url"], &reqTarget)
+		if rawReq, ok := args["require_target_url"]; ok && len(bytes.TrimSpace(rawReq)) > 0 {
+			if err := json.Unmarshal(rawReq, &reqTarget); err != nil {
+				return fmt.Sprintf("invalid require_target_url argument: %v", err), true
+			}
+		}
 		cb, err := barrier.Compile([]byte(barrierSrc), barrier.UnlimitedLimits(reqTarget))
 		if err != nil {
 			return err.Error(), true
@@ -190,10 +228,22 @@ func dispatchMCPTool(name string, args map[string]json.RawMessage) (string, bool
 		}, "", "  ")
 		return string(b), false
 	case "joinlint_key_test":
+		rawBarrier, ok := args["barrier"]
+		if !ok {
+			return "missing required argument: barrier", true
+		}
 		var barrierSrc string
+		if err := json.Unmarshal(rawBarrier, &barrierSrc); err != nil {
+			return fmt.Sprintf("invalid barrier argument: %v", err), true
+		}
+		rawKeys, ok := args["keys"]
+		if !ok {
+			return "missing required argument: keys", true
+		}
 		var keys []string
-		_ = json.Unmarshal(args["barrier"], &barrierSrc)
-		_ = json.Unmarshal(args["keys"], &keys)
+		if err := json.Unmarshal(rawKeys, &keys); err != nil {
+			return fmt.Sprintf("invalid keys argument: %v", err), true
+		}
 		cb, err := barrier.Compile([]byte(barrierSrc), barrier.UnlimitedLimits(false))
 		if err != nil {
 			return err.Error(), true
@@ -210,9 +260,22 @@ func dispatchMCPTool(name string, args map[string]json.RawMessage) (string, bool
 		b, _ := json.MarshalIndent(res, "", "  ")
 		return string(b), false
 	case "joinlint_sim":
-		var barrierSrc, timelineSrc string
-		_ = json.Unmarshal(args["barrier"], &barrierSrc)
-		_ = json.Unmarshal(args["timeline"], &timelineSrc)
+		rawBarrier, ok := args["barrier"]
+		if !ok {
+			return "missing required argument: barrier", true
+		}
+		var barrierSrc string
+		if err := json.Unmarshal(rawBarrier, &barrierSrc); err != nil {
+			return fmt.Sprintf("invalid barrier argument: %v", err), true
+		}
+		rawTL, ok := args["timeline"]
+		if !ok {
+			return "missing required argument: timeline", true
+		}
+		var timelineSrc string
+		if err := json.Unmarshal(rawTL, &timelineSrc); err != nil {
+			return fmt.Sprintf("invalid timeline argument: %v", err), true
+		}
 		rep, err := barrier.SimulateTimeline([]byte(barrierSrc), []byte(timelineSrc), barrier.UnlimitedLimits(false))
 		if err != nil {
 			return err.Error(), true

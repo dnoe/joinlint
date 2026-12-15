@@ -14,7 +14,7 @@ import (
 	"github.com/dnoe/joinlint/pkg/spec"
 )
 
-const Version = "0.1.0"
+var Version = "0.1.0"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))

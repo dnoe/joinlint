@@ -381,89 +381,126 @@ type jsonSink interface {
 func writeJSON(buf jsonSink, v Value, pretty bool, indent int) error {
 	switch v.Kind {
 	case KindNull:
-		buf.WriteString("null")
+		_, err := buf.WriteString("null")
+		return err
 	case KindBool:
 		if v.Bool {
-			buf.WriteString("true")
-		} else {
-			buf.WriteString("false")
+			_, err := buf.WriteString("true")
+			return err
 		}
+		_, err := buf.WriteString("false")
+		return err
 	case KindNumber:
 		s := v.Num.String()
 		if err := decimal.ValidateJSONNumber(s); err != nil {
 			return err
 		}
-		buf.WriteString(s)
+		_, err := buf.WriteString(s)
+		return err
 	case KindString:
-		writeJSONString(buf, v.Str)
+		return writeJSONString(buf, v.Str)
 	case KindArray:
 		if len(v.Arr) == 0 {
-			buf.WriteString("[]")
-			return nil
+			_, err := buf.WriteString("[]")
+			return err
 		}
-		buf.WriteByte('[')
+		if err := buf.WriteByte('['); err != nil {
+			return err
+		}
 		for i, elem := range v.Arr {
 			if i > 0 {
-				buf.WriteByte(',')
+				if err := buf.WriteByte(','); err != nil {
+					return err
+				}
 			}
 			if pretty {
-				buf.WriteByte('\n')
-				writeIndent(buf, indent+1)
+				if err := buf.WriteByte('\n'); err != nil {
+					return err
+				}
+				if err := writeIndent(buf, indent+1); err != nil {
+					return err
+				}
 			}
 			if err := writeJSON(buf, elem, pretty, indent+1); err != nil {
 				return err
 			}
 		}
 		if pretty {
-			buf.WriteByte('\n')
-			writeIndent(buf, indent)
+			if err := buf.WriteByte('\n'); err != nil {
+				return err
+			}
+			if err := writeIndent(buf, indent); err != nil {
+				return err
+			}
 		}
-		buf.WriteByte(']')
+		return buf.WriteByte(']')
 	case KindObject:
 		if len(v.Fields) == 0 {
-			buf.WriteString("{}")
-			return nil
+			_, err := buf.WriteString("{}")
+			return err
 		}
-		buf.WriteByte('{')
+		if err := buf.WriteByte('{'); err != nil {
+			return err
+		}
 		for i, f := range v.Fields {
 			if i > 0 {
-				buf.WriteByte(',')
+				if err := buf.WriteByte(','); err != nil {
+					return err
+				}
 			}
 			if pretty {
-				buf.WriteByte('\n')
-				writeIndent(buf, indent+1)
+				if err := buf.WriteByte('\n'); err != nil {
+					return err
+				}
+				if err := writeIndent(buf, indent+1); err != nil {
+					return err
+				}
 			}
-			writeJSONString(buf, f.Key)
+			if err := writeJSONString(buf, f.Key); err != nil {
+				return err
+			}
 			if pretty {
-				buf.WriteString(": ")
+				if _, err := buf.WriteString(": "); err != nil {
+					return err
+				}
 			} else {
-				buf.WriteByte(':')
+				if err := buf.WriteByte(':'); err != nil {
+					return err
+				}
 			}
 			if err := writeJSON(buf, f.Val, pretty, indent+1); err != nil {
 				return err
 			}
 		}
 		if pretty {
-			buf.WriteByte('\n')
-			writeIndent(buf, indent)
+			if err := buf.WriteByte('\n'); err != nil {
+				return err
+			}
+			if err := writeIndent(buf, indent); err != nil {
+				return err
+			}
 		}
-		buf.WriteByte('}')
+		return buf.WriteByte('}')
 	default:
 		return fmt.Errorf("unsupported IR kind %v", v.Kind)
+	}
+}
+
+func writeIndent(buf jsonSink, level int) error {
+	for i := 0; i < level; i++ {
+		if _, err := buf.WriteString("  "); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func writeIndent(buf jsonSink, level int) {
-	for i := 0; i < level; i++ {
-		_, _ = buf.WriteString("  ")
-	}
-}
-
 const hexDigits = "0123456789abcdef"
 
-func writeJSONString(buf jsonSink, s string) {
-	_ = buf.WriteByte('"')
+func writeJSONString(buf jsonSink, s string) error {
+	if err := buf.WriteByte('"'); err != nil {
+		return err
+	}
 	start := 0
 	for i := 0; i < len(s); {
 		if b := s[i]; b < utf8.RuneSelf {
@@ -472,26 +509,48 @@ func writeJSONString(buf jsonSink, s string) {
 				continue
 			}
 			if start < i {
-				_, _ = buf.WriteString(s[start:i])
+				if _, err := buf.WriteString(s[start:i]); err != nil {
+					return err
+				}
 			}
 			switch b {
 			case '\\', '"':
-				_ = buf.WriteByte('\\')
-				_ = buf.WriteByte(b)
+				if err := buf.WriteByte('\\'); err != nil {
+					return err
+				}
+				if err := buf.WriteByte(b); err != nil {
+					return err
+				}
 			case '\b':
-				_, _ = buf.WriteString(`\b`)
+				if _, err := buf.WriteString(`\b`); err != nil {
+					return err
+				}
 			case '\f':
-				_, _ = buf.WriteString(`\f`)
+				if _, err := buf.WriteString(`\f`); err != nil {
+					return err
+				}
 			case '\n':
-				_, _ = buf.WriteString(`\n`)
+				if _, err := buf.WriteString(`\n`); err != nil {
+					return err
+				}
 			case '\r':
-				_, _ = buf.WriteString(`\r`)
+				if _, err := buf.WriteString(`\r`); err != nil {
+					return err
+				}
 			case '\t':
-				_, _ = buf.WriteString(`\t`)
+				if _, err := buf.WriteString(`\t`); err != nil {
+					return err
+				}
 			default:
-				_, _ = buf.WriteString(`\u00`)
-				_ = buf.WriteByte(hexDigits[b>>4])
-				_ = buf.WriteByte(hexDigits[b&0xF])
+				if _, err := buf.WriteString(`\u00`); err != nil {
+					return err
+				}
+				if err := buf.WriteByte(hexDigits[b>>4]); err != nil {
+					return err
+				}
+				if err := buf.WriteByte(hexDigits[b&0xF]); err != nil {
+					return err
+				}
 			}
 			i++
 			start = i
@@ -500,19 +559,29 @@ func writeJSONString(buf jsonSink, s string) {
 		c, size := utf8.DecodeRuneInString(s[i:])
 		if c == utf8.RuneError && size == 1 {
 			if start < i {
-				_, _ = buf.WriteString(s[start:i])
+				if _, err := buf.WriteString(s[start:i]); err != nil {
+					return err
+				}
 			}
-			_, _ = buf.WriteString("\xef\xbf\xbd")
+			if _, err := buf.WriteString("\xef\xbf\xbd"); err != nil {
+				return err
+			}
 			i += size
 			start = i
 			continue
 		}
 		if c == '\u2028' || c == '\u2029' {
 			if start < i {
-				_, _ = buf.WriteString(s[start:i])
+				if _, err := buf.WriteString(s[start:i]); err != nil {
+					return err
+				}
 			}
-			_, _ = buf.WriteString(`\u202`)
-			_ = buf.WriteByte(hexDigits[c&0xF])
+			if _, err := buf.WriteString(`\u202`); err != nil {
+				return err
+			}
+			if err := buf.WriteByte(hexDigits[c&0xF]); err != nil {
+				return err
+			}
 			i += size
 			start = i
 			continue
@@ -520,7 +589,9 @@ func writeJSONString(buf jsonSink, s string) {
 		i += size
 	}
 	if start < len(s) {
-		_, _ = buf.WriteString(s[start:])
+		if _, err := buf.WriteString(s[start:]); err != nil {
+			return err
+		}
 	}
-	_ = buf.WriteByte('"')
+	return buf.WriteByte('"')
 }

@@ -1,0 +1,38 @@
+{
+  "schema": "joinhook.timeout/v1",
+  "target_url": "https://api.spoolhook.dev/v1/in/q_err",
+  "outcome": "timeout",
+  "emitted_at": 1797000120,
+  "headers": {
+    "X-Hook-Correlation-Key": "20",
+    "X-Hook-Dedupe-Key": "bar_golden_02:20:ttl",
+    "X-Hook-Hop-Count": "1",
+    "X-Hook-Ordering-Key": "20",
+    "X-JoinHook-Outcome": "timeout"
+  },
+  "payload": {
+    "schema": "joinhook.timeout/v1",
+    "barrier_id": "bar_golden_02",
+    "barrier_name": "golden-p2p",
+    "correlation_key": "20",
+    "outcome": "timeout",
+    "reason": "ttl_expired",
+    "action": "close_barrier",
+    "barrier_closed": true,
+    "first_seen_at": 1797000000,
+    "emitted_at": 1797000120,
+    "waited_sec": 120,
+    "have_slots": {
+      "po": {
+        "count": 1,
+        "ready": true,
+        "first_at": 1797000000,
+        "last_at": 1797000000
+      }
+    },
+    "missing_slots": [
+      "asn",
+      "invoice"
+    ]
+  }
+}

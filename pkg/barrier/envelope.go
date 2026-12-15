@@ -43,14 +43,14 @@ type ReconcileReport struct {
 }
 
 var allowlistedProvenanceHeaders = map[string]bool{
-	"x-hook-event":            true,
-	"x-webhook-event":         true,
-	"x-hook-dedupe-key":       true,
+	"x-hook-event":              true,
+	"x-webhook-event":           true,
+	"x-hook-dedupe-key":         true,
 	"x-webhook-idempotency-key": true,
-	"x-hook-ordering-key":     true,
-	"x-hook-source":           true,
-	"x-github-event":          true,
-	"x-shopify-topic":         true,
+	"x-hook-ordering-key":       true,
+	"x-hook-source":             true,
+	"x-github-event":            true,
+	"x-shopify-topic":           true,
 }
 
 // SanitizeProvenanceHeaders extracts only safe non-secret provenance headers for downstream emission.

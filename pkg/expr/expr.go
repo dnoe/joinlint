@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/dnoe/joinlint/pkg/decimal"
 	"github.com/dnoe/joinlint/pkg/ir"
@@ -59,8 +60,8 @@ type Program struct {
 	idents []string
 }
 
-func (p *Program) Source() string      { return p.raw }
-func (p *Program) Idents() []string    { return append([]string(nil), p.idents...) }
+func (p *Program) Source() string   { return p.raw }
+func (p *Program) Idents() []string { return append([]string(nil), p.idents...) }
 func (p *Program) Evaluate(ec EvalContext) (ir.Value, error) {
 	if p == nil || p.root == nil {
 		return ir.Null(), nil
@@ -135,13 +136,24 @@ type lexer struct {
 	pos int
 }
 
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
 func (l *lexer) tokenize() ([]token, error) {
 	var out []token
 	for l.pos < len(l.src) {
 		ch := l.src[l.pos]
-		if unicode.IsSpace(rune(ch)) {
+		if isASCIIWhitespace(ch) {
 			l.pos++
 			continue
+		}
+		if ch >= 0x80 {
+			r, size := utf8.DecodeRuneInString(l.src[l.pos:])
+			if unicode.IsSpace(r) {
+				l.pos += size
+				continue
+			}
 		}
 		switch {
 		case ch == '(':
@@ -300,7 +312,7 @@ func (l *lexer) readPath() (string, error) {
 			l.pos++
 			continue
 		}
-		if bracket == 0 && (unicode.IsSpace(rune(ch)) || ch == ')' || ch == ',' || ch == '=' || ch == '!' || ch == '<' || ch == '>' || ch == '&' || ch == '|') {
+		if bracket == 0 && (isASCIIWhitespace(ch) || ch == ')' || ch == ',' || ch == '=' || ch == '!' || ch == '<' || ch == '>' || ch == '&' || ch == '|') {
 			break
 		}
 		l.pos++
@@ -423,34 +435,33 @@ func (n *notNode) eval(ec EvalContext, depth int) (ir.Value, error) {
 	return ir.Bool(!truthy(v)), nil
 }
 
-type binLogicNode struct {
-	op          tokKind
-	left, right node
+type chainLogicNode struct {
+	op    tokKind
+	terms []node
 }
 
-func (n *binLogicNode) eval(ec EvalContext, depth int) (ir.Value, error) {
+func (n *chainLogicNode) eval(ec EvalContext, depth int) (ir.Value, error) {
 	if depth >= MaxCallDepth {
 		return ir.Null(), fmt.Errorf("%w: max expression depth exceeded", ErrEval)
 	}
 	if err := ec.Budget.Step(); err != nil {
 		return ir.Null(), err
 	}
-	lv, err := n.left.eval(ec, depth+1)
-	if err != nil {
-		return ir.Null(), err
+	var last bool
+	for _, term := range n.terms {
+		v, err := term.eval(ec, depth+1)
+		if err != nil {
+			return ir.Null(), err
+		}
+		last = truthy(v)
+		if n.op == tokAnd && !last {
+			return ir.Bool(false), nil
+		}
+		if n.op == tokOr && last {
+			return ir.Bool(true), nil
+		}
 	}
-	lb := truthy(lv)
-	if n.op == tokAnd && !lb {
-		return ir.Bool(false), nil
-	}
-	if n.op == tokOr && lb {
-		return ir.Bool(true), nil
-	}
-	rv, err := n.right.eval(ec, depth+1)
-	if err != nil {
-		return ir.Null(), err
-	}
-	return ir.Bool(truthy(rv)), nil
+	return ir.Bool(last), nil
 }
 
 type cmpNode struct {
@@ -849,15 +860,19 @@ func (p *parser) parseOr(depth int) (node, error) {
 	if err != nil {
 		return nil, err
 	}
+	if p.cur().kind != tokOr {
+		return left, nil
+	}
+	terms := []node{left}
 	for p.cur().kind == tokOr {
 		p.next()
 		right, err := p.parseAnd(depth)
 		if err != nil {
 			return nil, err
 		}
-		left = &binLogicNode{op: tokOr, left: left, right: right}
+		terms = append(terms, right)
 	}
-	return left, nil
+	return &chainLogicNode{op: tokOr, terms: terms}, nil
 }
 
 func (p *parser) parseAnd(depth int) (node, error) {
@@ -865,15 +880,19 @@ func (p *parser) parseAnd(depth int) (node, error) {
 	if err != nil {
 		return nil, err
 	}
+	if p.cur().kind != tokAnd {
+		return left, nil
+	}
+	terms := []node{left}
 	for p.cur().kind == tokAnd {
 		p.next()
 		right, err := p.parseCmp(depth)
 		if err != nil {
 			return nil, err
 		}
-		left = &binLogicNode{op: tokAnd, left: left, right: right}
+		terms = append(terms, right)
 	}
-	return left, nil
+	return &chainLogicNode{op: tokAnd, terms: terms}, nil
 }
 
 func (p *parser) parseCmp(depth int) (node, error) {
@@ -1011,9 +1030,10 @@ func collectIdents(n node, seen map[string]bool, out *[]string) {
 		}
 	case *notNode:
 		collectIdents(x.inner, seen, out)
-	case *binLogicNode:
-		collectIdents(x.left, seen, out)
-		collectIdents(x.right, seen, out)
+	case *chainLogicNode:
+		for _, t := range x.terms {
+			collectIdents(t, seen, out)
+		}
 	case *cmpNode:
 		collectIdents(x.left, seen, out)
 		collectIdents(x.right, seen, out)
@@ -1031,7 +1051,11 @@ func truthy(v ir.Value) bool {
 	case ir.KindBool:
 		return v.Bool
 	case ir.KindNumber:
-		return v.Num.String() != "0"
+		r, err := decimal.Parse(v.Num)
+		if err != nil {
+			return v.Num.String() != "0"
+		}
+		return r.Sign() != 0
 	case ir.KindString:
 		return v.Str != ""
 	case ir.KindArray:

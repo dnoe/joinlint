@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Run race tests and coverage
+        run: |
+          go test -count=1 -race -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out
+
+      - name: Fuzz smoke checks
+        run: |
+          go test -fuzz="^FuzzDecimalParseAndRound$" -fuzztime=2s ./pkg/decimal
+          go test -fuzz="^FuzzDecodeEncodeJSON$" -fuzztime=2s ./pkg/ir
+          go test -fuzz="^FuzzCompileAndEvalPath$" -fuzztime=2s ./pkg/jsonpath
+          go test -fuzz="^FuzzNormalizeToJSON$" -fuzztime=2s ./pkg/spec
+          go test -fuzz="^FuzzCompileAndEvalExpr$" -fuzztime=2s ./pkg/expr
+          go test -fuzz="^FuzzKeyNormalize$" -fuzztime=2s ./pkg/key
+          go test -fuzz="^FuzzCompileBarrier$" -fuzztime=2s ./pkg/barrier
+          go test -fuzz="^FuzzSimulateTimeline$" -fuzztime=2s ./pkg/barrier
+          go test -fuzz="^FuzzServeMCP$" -fuzztime=2s ./cmd/joinlint

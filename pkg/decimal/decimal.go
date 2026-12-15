@@ -63,8 +63,8 @@ func ValidateRat(r *big.Rat) error {
 func Parse(v any) (*big.Rat, error) {
 	switch x := v.(type) {
 	case *big.Rat:
-		if x == nil {
-			return nil, fmt.Errorf("%w: nil rational", ErrInvalidNumber)
+		if err := ValidateRat(x); err != nil {
+			return nil, err
 		}
 		return new(big.Rat).Set(x), nil
 	case int:
@@ -210,18 +210,39 @@ func ValidateJSONNumber(raw string) error {
 }
 
 func Add(a, b *big.Rat) *big.Rat {
+	if a == nil {
+		a = new(big.Rat)
+	}
+	if b == nil {
+		b = new(big.Rat)
+	}
 	return new(big.Rat).Add(a, b)
 }
 
 func Sub(a, b *big.Rat) *big.Rat {
+	if a == nil {
+		a = new(big.Rat)
+	}
+	if b == nil {
+		b = new(big.Rat)
+	}
 	return new(big.Rat).Sub(a, b)
 }
 
 func Mul(a, b *big.Rat) *big.Rat {
+	if a == nil {
+		a = new(big.Rat)
+	}
+	if b == nil {
+		b = new(big.Rat)
+	}
 	return new(big.Rat).Mul(a, b)
 }
 
 func Div(a, b *big.Rat) (*big.Rat, error) {
+	if a == nil || b == nil {
+		return nil, fmt.Errorf("%w: nil rational", ErrInvalidNumber)
+	}
 	if b.Sign() == 0 {
 		return nil, ErrDivisionByZero
 	}
@@ -229,6 +250,9 @@ func Div(a, b *big.Rat) (*big.Rat, error) {
 }
 
 func Abs(a *big.Rat) *big.Rat {
+	if a == nil {
+		return new(big.Rat)
+	}
 	return new(big.Rat).Abs(a)
 }
 
@@ -395,6 +419,9 @@ func FormatNormalized(r *big.Rat, maxScale int) (json.Number, error) {
 	}
 	if s == "-0" {
 		s = "0"
+	}
+	if len(s) > MaxDecimalLen {
+		return "", fmt.Errorf("%w: formatted length exceeds %d digits", ErrNumberTooLarge, MaxDecimalLen)
 	}
 	return json.Number(s), nil
 }

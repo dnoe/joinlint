@@ -2,6 +2,7 @@ package spec
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -35,7 +36,10 @@ func NormalizeToJSON(raw []byte) ([]byte, error) {
 	}
 
 	// Try JSONC (strip comments & trailing commas) if first non-comment char is '{' or '['.
-	stripped := stripJSONCCommentsAndTrailingCommas(trimmed)
+	stripped, err := stripJSONCCommentsAndTrailingCommas(trimmed)
+	if err != nil {
+		return nil, err
+	}
 	strippedTrimmed := bytes.TrimSpace(stripped)
 	if len(strippedTrimmed) > 0 && (strippedTrimmed[0] == '{' || strippedTrimmed[0] == '[') {
 		val, err := ir.DecodeJSON(strippedTrimmed)
@@ -53,7 +57,7 @@ func NormalizeToJSON(raw []byte) ([]byte, error) {
 	return ir.EncodeJSON(val, false)
 }
 
-func stripJSONCCommentsAndTrailingCommas(src []byte) []byte {
+func stripJSONCCommentsAndTrailingCommas(src []byte) ([]byte, error) {
 	var out bytes.Buffer
 	inStr := false
 	esc := false
@@ -97,10 +101,18 @@ func stripJSONCCommentsAndTrailingCommas(src []byte) []byte {
 			}
 			if src[i+1] == '*' {
 				i += 2
-				for i+1 < len(src) && !(src[i] == '*' && src[i+1] == '/') {
+				closed := false
+				for i+1 < len(src) {
+					if src[i] == '*' && src[i+1] == '/' {
+						i++
+						closed = true
+						break
+					}
 					i++
 				}
-				i++
+				if !closed {
+					return nil, fmt.Errorf("%w: unterminated block comment", ErrInvalidSpec)
+				}
 				continue
 			}
 		}
@@ -141,7 +153,7 @@ func stripJSONCCommentsAndTrailingCommas(src []byte) []byte {
 		}
 		clean.WriteByte(c)
 	}
-	return clean.Bytes()
+	return clean.Bytes(), nil
 }
 
 type yamlLine struct {
@@ -188,6 +200,14 @@ func parseYAMLSubset(src string) (ir.Value, error) {
 	return val, nil
 }
 
+func canOpenYAMLQuote(line string, idx int) bool {
+	if idx == 0 {
+		return true
+	}
+	prev := line[idx-1]
+	return prev == ' ' || prev == '\t' || prev == ':' || prev == '-' || prev == '[' || prev == ','
+}
+
 func stripYAMLInlineComment(line string) string {
 	inSingle := false
 	inDouble := false
@@ -206,15 +226,19 @@ func stripYAMLInlineComment(line string) string {
 		}
 		if inSingle {
 			if c == '\'' {
+				if i+1 < len(line) && line[i+1] == '\'' {
+					i++
+					continue
+				}
 				inSingle = false
 			}
 			continue
 		}
-		if c == '"' {
+		if c == '"' && canOpenYAMLQuote(line, i) {
 			inDouble = true
 			continue
 		}
-		if c == '\'' {
+		if c == '\'' && canOpenYAMLQuote(line, i) {
 			inSingle = true
 			continue
 		}
@@ -266,7 +290,11 @@ func parseYAMLSeq(lines []yamlLine, pos int, baseIndent int, depth int) (ir.Valu
 		}
 		// Inline JSON object/array or inline map item `- key: val`
 		if strings.HasPrefix(rest, "{") || strings.HasPrefix(rest, "[") {
-			elem, err := ir.DecodeJSON(stripJSONCCommentsAndTrailingCommas([]byte(rest)))
+			cleanRest, cErr := stripJSONCCommentsAndTrailingCommas([]byte(rest))
+			if cErr != nil {
+				return ir.Value{}, pos, fmt.Errorf("%w: line %d: %v", ErrInvalidSpec, lineNo, cErr)
+			}
+			elem, err := ir.DecodeJSON(cleanRest)
 			if err != nil {
 				return ir.Value{}, pos, fmt.Errorf("%w: line %d: %v", ErrInvalidSpec, lineNo, err)
 			}
@@ -338,7 +366,7 @@ func parseYAMLMap(lines []yamlLine, pos int, baseIndent int, depth int) (ir.Valu
 		var val ir.Value
 		var err error
 		if vPart == "" {
-			if pos < len(lines) && lines[pos].indent > baseIndent {
+			if pos < len(lines) && (lines[pos].indent > baseIndent || (lines[pos].indent == baseIndent && (lines[pos].text == "-" || strings.HasPrefix(lines[pos].text, "- ")))) {
 				val, pos, err = parseYAMLBlock(lines, pos, lines[pos].indent, depth+1)
 				if err != nil {
 					return ir.Value{}, pos, err
@@ -380,15 +408,19 @@ func splitYAMLKeyVal(s string) (string, string, bool) {
 		}
 		if inSingle {
 			if c == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
 				inSingle = false
 			}
 			continue
 		}
-		if c == '"' {
+		if c == '"' && canOpenYAMLQuote(s, i) {
 			inDouble = true
 			continue
 		}
-		if c == '\'' {
+		if c == '\'' && canOpenYAMLQuote(s, i) {
 			inSingle = true
 			continue
 		}
@@ -418,21 +450,45 @@ func unquoteYAMLKey(k string) (string, error) {
 func parseYAMLScalarOrInline(raw string, lineNo int) (ir.Value, error) {
 	s := strings.TrimSpace(raw)
 	if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
-		val, err := ir.DecodeJSON(stripJSONCCommentsAndTrailingCommas([]byte(s)))
+		clean, err := stripJSONCCommentsAndTrailingCommas([]byte(s))
+		if err != nil {
+			return ir.Value{}, fmt.Errorf("%w: line %d: %v", ErrInvalidSpec, lineNo, err)
+		}
+		val, err := ir.DecodeJSON(clean)
 		if err != nil {
 			return ir.Value{}, fmt.Errorf("%w: line %d: %v", ErrInvalidSpec, lineNo, err)
 		}
 		return val, nil
 	}
-	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+	if strings.HasPrefix(s, "\"") {
+		var uq string
+		if err := json.Unmarshal([]byte(s), &uq); err == nil {
+			return ir.String(uq), nil
+		}
 		uq, err := strconv.Unquote(s)
 		if err != nil {
 			return ir.Value{}, fmt.Errorf("%w: invalid double-quoted string at line %d: %v", ErrInvalidSpec, lineNo, err)
 		}
 		return ir.String(uq), nil
 	}
-	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
-		return ir.String(strings.ReplaceAll(s[1:len(s)-1], "''", "'")), nil
+	if strings.HasPrefix(s, "'") {
+		if len(s) < 2 || s[len(s)-1] != '\'' {
+			return ir.Value{}, fmt.Errorf("%w: invalid single-quoted string at line %d", ErrInvalidSpec, lineNo)
+		}
+		var b strings.Builder
+		inner := s[1 : len(s)-1]
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\'' {
+				if i+1 < len(inner) && inner[i+1] == '\'' {
+					b.WriteByte('\'')
+					i++
+					continue
+				}
+				return ir.Value{}, fmt.Errorf("%w: invalid single-quoted string at line %d", ErrInvalidSpec, lineNo)
+			}
+			b.WriteByte(inner[i])
+		}
+		return ir.String(b.String()), nil
 	}
 	switch s {
 	case "null", "~":
