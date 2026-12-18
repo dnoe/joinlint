@@ -16,6 +16,7 @@ const (
 
 var (
 	ErrInvalidNormalizeSpec = errors.New("invalid key normalization step")
+	ErrInvalidKey           = errors.New("invalid correlation key")
 	ErrEmptyKey             = errors.New("correlation key is empty after normalization")
 	ErrKeyTooLong           = errors.New("correlation key exceeds maximum length")
 )
@@ -98,8 +99,8 @@ func (n *Normalizer) Normalize(raw string) (string, error) {
 	if len(raw) > MaxKeyBytes*4 {
 		return "", fmt.Errorf("%w: input exceeds bounds", ErrKeyTooLong)
 	}
-	if strings.ContainsAny(raw, "\r\n\x00") {
-		return "", fmt.Errorf("%w: control characters are not allowed in correlation key", ErrInvalidNormalizeSpec)
+	if hasASCIIControlChar(raw) {
+		return "", fmt.Errorf("%w: control characters are not allowed in correlation key", ErrInvalidKey)
 	}
 	cur := raw
 	if n != nil {
@@ -127,7 +128,17 @@ func (n *Normalizer) Normalize(raw string) (string, error) {
 					return "", fmt.Errorf("%w: key %q did not match regex_extract %q", ErrEmptyKey, cur, st.Arg)
 				}
 				if len(matches) > 1 {
-					cur = matches[1]
+					picked := ""
+					for _, g := range matches[1:] {
+						if g != "" {
+							picked = g
+							break
+						}
+					}
+					if picked == "" {
+						return "", fmt.Errorf("%w: key %q matched regex_extract %q with empty capture group", ErrEmptyKey, cur, st.Arg)
+					}
+					cur = picked
 				} else {
 					cur = matches[0]
 				}
@@ -135,6 +146,9 @@ func (n *Normalizer) Normalize(raw string) (string, error) {
 		}
 	}
 	cur = strings.TrimSpace(cur)
+	if hasASCIIControlChar(cur) {
+		return "", fmt.Errorf("%w: control characters are not allowed in correlation key", ErrInvalidKey)
+	}
 	if cur == "" {
 		return "", ErrEmptyKey
 	}
@@ -142,6 +156,16 @@ func (n *Normalizer) Normalize(raw string) (string, error) {
 		return "", fmt.Errorf("%w: normalized key exceeds %d bytes", ErrKeyTooLong, MaxKeyBytes)
 	}
 	return cur, nil
+}
+
+func hasASCIIControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x20 || b == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func removeChars(s, cut string) string {

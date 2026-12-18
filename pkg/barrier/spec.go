@@ -61,6 +61,50 @@ func UnlimitedLimits(requireTargetURL bool) Limits {
 	}
 }
 
+// LimitsForPlan returns compiler limits aligned with JoinHook's billing tiers
+// ("sandbox", "pro", "scale", or "unlimited").
+func LimitsForPlan(plan string, requireTargetURL bool) (Limits, error) {
+	switch strings.ToLower(strings.TrimSpace(plan)) {
+	case "", "unlimited":
+		return UnlimitedLimits(requireTargetURL), nil
+	case "sandbox":
+		return Limits{
+			MaxTTLSec:           24 * 3600,
+			MaxSlots:            3,
+			AllowMany:           false,
+			MaxItemsPerSlot:     1,
+			AllowReconcile:      false,
+			MaxReconcileChecks:  0,
+			RequireTargetURL:    requireTargetURL,
+			AllowPrivateTargets: false,
+		}, nil
+	case "pro":
+		return Limits{
+			MaxTTLSec:           14 * 24 * 3600,
+			MaxSlots:            6,
+			AllowMany:           true,
+			MaxItemsPerSlot:     16,
+			AllowReconcile:      true,
+			MaxReconcileChecks:  16,
+			RequireTargetURL:    requireTargetURL,
+			AllowPrivateTargets: false,
+		}, nil
+	case "scale":
+		return Limits{
+			MaxTTLSec:           60 * 24 * 3600,
+			MaxSlots:            12,
+			AllowMany:           true,
+			MaxItemsPerSlot:     64,
+			AllowReconcile:      true,
+			MaxReconcileChecks:  64,
+			RequireTargetURL:    requireTargetURL,
+			AllowPrivateTargets: false,
+		}, nil
+	default:
+		return Limits{}, fmt.Errorf("%w: unsupported plan %q (expected sandbox, pro, scale, or unlimited)", ErrInvalidBarrier, plan)
+	}
+}
+
 type SLAConfig struct {
 	Anchor     string `json:"anchor"`
 	TimeoutSec int64  `json:"timeout_sec"`
@@ -158,12 +202,20 @@ func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidBarrier, err)
 	}
-	rootVal, err := ir.DecodeJSON(canon)
+	rootVal, err := ir.DecodeJSONStrict(canon)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidBarrier, err)
 	}
 	if rootVal.Kind != ir.KindObject {
 		return nil, fmt.Errorf("%w: top-level spec must be an object", ErrInvalidBarrier)
+	}
+	if err := rejectUnknownKeys(rootVal, "spec", "version", "name", "ttl", "ttl_sec", "key", "slots", "quorum", "reconcile", "emit"); err != nil {
+		return nil, err
+	}
+	if _, hasTTL := rootVal.Get("ttl"); hasTTL {
+		if _, hasTTLSec := rootVal.Get("ttl_sec"); hasTTLSec {
+			return nil, fmt.Errorf("%w: specify either ttl or ttl_sec, not both", ErrInvalidBarrier)
+		}
 	}
 
 	b := &CompiledBarrier{
@@ -214,6 +266,9 @@ func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
 	if keyVal, ok := rootVal.Get("key"); ok {
 		if keyVal.Kind != ir.KindObject {
 			return nil, fmt.Errorf("%w: key must be an object", ErrInvalidBarrier)
+		}
+		if err := rejectUnknownKeys(keyVal, "key", "header", "normalize"); err != nil {
+			return nil, err
 		}
 		if hdrVal, ok := keyVal.Get("header"); ok {
 			if hdrVal.Kind != ir.KindString || strings.TrimSpace(hdrVal.Str) == "" {
@@ -276,11 +331,21 @@ func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
 		b.SlotMap[sname] = sc
 	}
 
-	// Second pass: validate SLA anchor references now that all slot names are known.
+	// Second pass: validate SLA anchor references and cross-slot ready_when expressions now that all slot names are known.
 	for _, sc := range b.Slots {
-		if sc.SLA != nil && sc.SLA.Anchor != "first_seen" {
-			if _, exists := b.SlotMap[sc.SLA.Anchor]; !exists {
-				return nil, fmt.Errorf("%w: slot %q sla_after.anchor %q is not first_seen or a declared slot", ErrInvalidBarrier, sc.Name, sc.SLA.Anchor)
+		if sc.ReadyProg != nil {
+			if err := validateCrossSlotExpr(sc.ReadyProg, b.SlotMap, fmt.Sprintf("slot %q ready_when", sc.Name), true); err != nil {
+				return nil, err
+			}
+		}
+		if sc.SLA != nil {
+			if sc.SLA.Anchor != "first_seen" {
+				if _, exists := b.SlotMap[sc.SLA.Anchor]; !exists {
+					return nil, fmt.Errorf("%w: slot %q sla_after.anchor %q is not first_seen or a declared slot", ErrInvalidBarrier, sc.Name, sc.SLA.Anchor)
+				}
+				if sc.SLA.Anchor == sc.Name && sc.Cardinality == "one" && sc.ReadyProg == nil {
+					return nil, fmt.Errorf("%w: slot %q sla_after.anchor cannot reference itself on cardinality=one without ready_when", ErrInvalidBarrier, sc.Name)
+				}
 			}
 		}
 	}
@@ -298,10 +363,8 @@ func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
 			if err != nil {
 				return nil, fmt.Errorf("%w: quorum expression: %v", ErrInvalidBarrier, err)
 			}
-			for _, id := range prog.Idents() {
-				if _, exists := b.SlotMap[id]; !exists {
-					return nil, fmt.Errorf("%w: quorum references unknown slot %q", ErrInvalidBarrier, id)
-				}
+			if err := validateCrossSlotExpr(prog, b.SlotMap, "quorum", false); err != nil {
+				return nil, err
 			}
 			b.QuorumMode = "expr"
 			b.QuorumSrc = qStr
@@ -341,6 +404,9 @@ func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
 			if item.Kind != ir.KindObject {
 				return nil, fmt.Errorf("%w: reconcile[%d] must be an object", ErrInvalidBarrier, i)
 			}
+			if err := rejectUnknownKeys(item, fmt.Sprintf("reconcile[%d]", i), "id", "description", "check", "severity"); err != nil {
+				return nil, err
+			}
 			idV, _ := item.Get("id")
 			if idV.Kind != ir.KindString || !reconcileIDRe.MatchString(strings.TrimSpace(idV.Str)) {
 				return nil, fmt.Errorf("%w: reconcile[%d].id must match [a-zA-Z0-9_.-]{1,64}", ErrInvalidBarrier, i)
@@ -357,6 +423,9 @@ func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
 			prog, err := expr.Compile(chkV.Str)
 			if err != nil {
 				return nil, fmt.Errorf("%w: reconcile[%s].check: %v", ErrInvalidBarrier, idStr, err)
+			}
+			if err := validateCrossSlotExpr(prog, b.SlotMap, fmt.Sprintf("reconcile[%s].check", idStr), true); err != nil {
+				return nil, err
 			}
 			sev := "discrepancy"
 			if sevV, ok := item.Get("severity"); ok {
@@ -393,6 +462,14 @@ func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
 	if emitVal, ok := rootVal.Get("emit"); ok {
 		if emitVal.Kind != ir.KindObject {
 			return nil, fmt.Errorf("%w: emit must be an object", ErrInvalidBarrier)
+		}
+		if err := rejectUnknownKeys(emitVal, "emit", "target_url", "exception_url", "on_late_arrival", "tombstone_ttl", "tombstone_ttl_sec"); err != nil {
+			return nil, err
+		}
+		if _, hasTT := emitVal.Get("tombstone_ttl"); hasTT {
+			if _, hasTTS := emitVal.Get("tombstone_ttl_sec"); hasTTS {
+				return nil, fmt.Errorf("%w: emit specify either tombstone_ttl or tombstone_ttl_sec, not both", ErrInvalidBarrier)
+			}
 		}
 		if tv, ok := emitVal.Get("target_url"); ok {
 			if tv.Kind != ir.KindString {
@@ -447,6 +524,10 @@ func Compile(raw []byte, lim Limits) (*CompiledBarrier, error) {
 }
 
 func compileSlot(name string, obj ir.Value, barrierTTL int64, lim Limits) (*SlotConfig, error) {
+	if err := rejectUnknownKeys(obj, fmt.Sprintf("slot %q", name),
+		"required", "cardinality", "min_items", "max_items", "on_conflict", "inbound_auth", "match", "key_expr", "ready_when", "sla_after"); err != nil {
+		return nil, err
+	}
 	sc := &SlotConfig{
 		Name:        name,
 		Required:    true,
@@ -525,6 +606,9 @@ func compileSlot(name string, obj ir.Value, barrierTTL int64, lim Limits) (*Slot
 		if err != nil {
 			return nil, fmt.Errorf("%w: slot %q match: %v", ErrInvalidBarrier, name, err)
 		}
+		if err := validateSingleEventExpr(p, fmt.Sprintf("slot %q match", name)); err != nil {
+			return nil, err
+		}
 		sc.MatchSrc = strings.TrimSpace(mv.Str)
 		sc.MatchProg = p
 	}
@@ -535,6 +619,9 @@ func compileSlot(name string, obj ir.Value, barrierTTL int64, lim Limits) (*Slot
 		p, err := expr.Compile(kv.Str)
 		if err != nil {
 			return nil, fmt.Errorf("%w: slot %q key_expr: %v", ErrInvalidBarrier, name, err)
+		}
+		if err := validateSingleEventExpr(p, fmt.Sprintf("slot %q key_expr", name)); err != nil {
+			return nil, err
 		}
 		sc.KeyExprSrc = strings.TrimSpace(kv.Str)
 		sc.KeyProg = p
@@ -553,6 +640,14 @@ func compileSlot(name string, obj ir.Value, barrierTTL int64, lim Limits) (*Slot
 	if sv, ok := obj.Get("sla_after"); ok {
 		if sv.Kind != ir.KindObject {
 			return nil, fmt.Errorf("%w: slot %q sla_after must be an object", ErrInvalidBarrier, name)
+		}
+		if err := rejectUnknownKeys(sv, fmt.Sprintf("slot %q sla_after", name), "anchor", "timeout", "timeout_sec", "action"); err != nil {
+			return nil, err
+		}
+		if _, hasT := sv.Get("timeout"); hasT {
+			if _, hasTS := sv.Get("timeout_sec"); hasTS {
+				return nil, fmt.Errorf("%w: slot %q sla_after specify either timeout or timeout_sec, not both", ErrInvalidBarrier, name)
+			}
 		}
 		sla := &SLAConfig{
 			Anchor: "first_seen",
@@ -594,9 +689,10 @@ func compileSlot(name string, obj ir.Value, barrierTTL int64, lim Limits) (*Slot
 }
 
 // ExtractRawKey resolves the raw correlation key from headers first, then slot.key_expr.
+// Raw values from headers and body expressions follow identical normalization rules (no pre-trim asymmetry).
 func (b *CompiledBarrier) ExtractRawKey(hdrs http.Header, body ir.Value, slot *SlotConfig) (string, error) {
 	if hdrs != nil {
-		if v := strings.TrimSpace(hdrs.Get(b.KeyHeader)); v != "" {
+		if v := hdrs.Get(b.KeyHeader); strings.TrimSpace(v) != "" {
 			return v, nil
 		}
 	}
@@ -612,6 +708,9 @@ func (b *CompiledBarrier) ExtractRawKey(hdrs http.Header, body ir.Value, slot *S
 		val, err := slot.KeyProg.Evaluate(ec)
 		if err != nil {
 			return "", fmt.Errorf("%w: key_expr evaluation failed: %v", ErrNoKey, err)
+		}
+		if val.Kind == ir.KindBool {
+			return "", fmt.Errorf("%w: key_expr cannot evaluate to boolean", ErrNoKey)
 		}
 		if val.Kind != ir.KindNull && val.Kind != ir.KindArray && val.Kind != ir.KindObject {
 			s, err := val.ScalarString()
@@ -743,6 +842,72 @@ func validateTargetURL(raw string, allowPrivate bool) error {
 	}
 	if u.Scheme != "https" {
 		return errors.New("must use https://")
+	}
+	return nil
+}
+
+func rejectUnknownKeys(obj ir.Value, scope string, allowed ...string) error {
+	allowSet := make(map[string]bool, len(allowed))
+	for _, k := range allowed {
+		allowSet[k] = true
+	}
+	for _, f := range obj.Fields {
+		if !allowSet[f.Key] {
+			return fmt.Errorf("%w: unknown field %q in %s", ErrInvalidBarrier, f.Key, scope)
+		}
+	}
+	return nil
+}
+
+func validateSingleEventExpr(prog *expr.Program, scopeLabel string) error {
+	if idents := prog.Idents(); len(idents) > 0 {
+		return fmt.Errorf("%w: %s cannot reference bare identifier %q", ErrInvalidBarrier, scopeLabel, idents[0])
+	}
+	for _, p := range prog.Paths() {
+		switch p.RootName {
+		case "", "root", "headers":
+		default:
+			return fmt.Errorf("%w: %s references unsupported variable $%s (allowed: $, $root, $headers)", ErrInvalidBarrier, scopeLabel, p.RootName)
+		}
+	}
+	return nil
+}
+
+func validateCrossSlotExpr(prog *expr.Program, slotMap map[string]*SlotConfig, scopeLabel string, allowPayloadPaths bool) error {
+	for _, id := range prog.Idents() {
+		if slotMap[id] == nil {
+			return fmt.Errorf("%w: %s references unknown slot %q", ErrInvalidBarrier, scopeLabel, id)
+		}
+	}
+	for _, p := range prog.Paths() {
+		switch p.RootName {
+		case "meta":
+			if len(p.Steps) != 2 || p.Steps[0].Kind != jsonpath.StepField || p.Steps[1].Kind != jsonpath.StepField {
+				return fmt.Errorf("%w: %s invalid $meta path %q (expected $meta.<slot>.<count|ready|first_at|last_at>)", ErrInvalidBarrier, scopeLabel, p.Raw)
+			}
+			slotName := p.Steps[0].Field
+			if slotMap[slotName] == nil {
+				return fmt.Errorf("%w: %s references unknown slot %q in %q", ErrInvalidBarrier, scopeLabel, slotName, p.Raw)
+			}
+			switch p.Steps[1].Field {
+			case "count", "ready", "first_at", "last_at":
+			default:
+				return fmt.Errorf("%w: %s invalid $meta field %q in %q", ErrInvalidBarrier, scopeLabel, p.Steps[1].Field, p.Raw)
+			}
+		case "", "root", "slots":
+			if !allowPayloadPaths {
+				return fmt.Errorf("%w: %s must reference slot names or $meta.<slot>.*, not payload path %q", ErrInvalidBarrier, scopeLabel, p.Raw)
+			}
+			if len(p.Steps) < 1 || p.Steps[0].Kind != jsonpath.StepField {
+				return fmt.Errorf("%w: %s path %q must start with a declared slot name", ErrInvalidBarrier, scopeLabel, p.Raw)
+			}
+			slotName := p.Steps[0].Field
+			if slotMap[slotName] == nil {
+				return fmt.Errorf("%w: %s references unknown slot %q in %q", ErrInvalidBarrier, scopeLabel, slotName, p.Raw)
+			}
+		default:
+			return fmt.Errorf("%w: %s references unsupported variable $%s", ErrInvalidBarrier, scopeLabel, p.RootName)
+		}
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package barrier
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,11 +12,18 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/dnoe/joinlint/pkg/expr"
 	"github.com/dnoe/joinlint/pkg/ir"
 	"github.com/dnoe/joinlint/pkg/spec"
 )
 
-const BaseSimEpoch int64 = 1797000000
+const (
+	BaseSimEpoch       int64 = 1797000000
+	MaxSimSteps              = 500
+	MaxSimCorrelations       = 500
+	MaxSimOffsetSec    int64 = 10 * 365 * 86400
+	MaxSimEmittedBytes       = 4 << 20
+)
 
 type SimEmission struct {
 	Schema    string            `json:"schema"`
@@ -68,9 +76,12 @@ type simCorrelation struct {
 }
 
 type MemoryEngine struct {
-	Barrier   *CompiledBarrier
-	BarrierID string
-	instances map[string]*simCorrelation
+	Barrier              *CompiledBarrier
+	BarrierID            string
+	instances            map[string]*simCorrelation
+	earliestNextDeadline int64
+	earliestTombstone    int64
+	maxCorrelations      int
 }
 
 func NewMemoryEngine(b *CompiledBarrier, barrierID string) *MemoryEngine {
@@ -84,16 +95,46 @@ func NewMemoryEngine(b *CompiledBarrier, barrierID string) *MemoryEngine {
 	}
 }
 
-func (m *MemoryEngine) purgeExpiredTombstones(now int64) {
-	for k, c := range m.instances {
-		if c.State == "closed" && c.TombstoneTo > 0 && c.TombstoneTo <= now {
-			delete(m.instances, k)
-		}
+func (m *MemoryEngine) noteNextDeadline(dl int64) {
+	if dl > 0 && (m.earliestNextDeadline == 0 || dl < m.earliestNextDeadline) {
+		m.earliestNextDeadline = dl
 	}
 }
 
+func (m *MemoryEngine) noteTombstone(tomb int64) {
+	if tomb > 0 && (m.earliestTombstone == 0 || tomb < m.earliestTombstone) {
+		m.earliestTombstone = tomb
+	}
+}
+
+func (m *MemoryEngine) purgeExpiredTombstones(now int64) {
+	var minTomb int64
+	for k, c := range m.instances {
+		if c.State == "closed" && c.TombstoneTo > 0 {
+			if c.TombstoneTo <= now {
+				delete(m.instances, k)
+				continue
+			}
+			if minTomb == 0 || c.TombstoneTo < minTomb {
+				minTomb = c.TombstoneTo
+			}
+		}
+	}
+	m.earliestTombstone = minTomb
+}
+
 func (m *MemoryEngine) AdvanceTime(now int64) []SimEmission {
-	m.purgeExpiredTombstones(now)
+	needTomb := m.earliestTombstone > 0 && m.earliestTombstone <= now
+	needDue := m.earliestNextDeadline > 0 && m.earliestNextDeadline <= now
+	if !needTomb && !needDue {
+		return nil
+	}
+	if needTomb {
+		m.purgeExpiredTombstones(now)
+	}
+	if !needDue {
+		return nil
+	}
 	keys := make([]string, 0, len(m.instances))
 	for k := range m.instances {
 		keys = append(keys, k)
@@ -101,6 +142,7 @@ func (m *MemoryEngine) AdvanceTime(now int64) []SimEmission {
 	sort.Strings(keys)
 
 	var emitted []SimEmission
+	var nextMinDL int64
 	for _, k := range keys {
 		c := m.instances[k]
 		if c == nil || c.State == "closed" {
@@ -161,7 +203,8 @@ func (m *MemoryEngine) AdvanceTime(now int64) []SimEmission {
 				c.State = "closed"
 				c.Outcome = "timeout"
 				c.CompletedAt = c.ExpiresAt
-				c.TombstoneTo = c.ExpiresAt + m.Barrier.Emit.TombstoneSec
+				c.TombstoneTo = safeAddInt64(c.ExpiresAt, m.Barrier.Emit.TombstoneSec)
+				m.noteTombstone(c.TombstoneTo)
 				break
 			}
 			sc := ev.slot
@@ -192,11 +235,19 @@ func (m *MemoryEngine) AdvanceTime(now int64) []SimEmission {
 				c.State = "closed"
 				c.Outcome = "timeout"
 				c.CompletedAt = dl
-				c.TombstoneTo = dl + m.Barrier.Emit.TombstoneSec
+				c.TombstoneTo = safeAddInt64(dl, m.Barrier.Emit.TombstoneSec)
+				m.noteTombstone(c.TombstoneTo)
 				break
 			}
 		}
+		if c.State == "open" {
+			nextDL := NextDeadlineAt(c.ExpiresAt, ComputeSLADeadlines(m.Barrier, c.FirstSeenAt, c.Meta, c.SLAFired))
+			if nextDL > 0 && (nextMinDL == 0 || nextDL < nextMinDL) {
+				nextMinDL = nextDL
+			}
+		}
 	}
+	m.earliestNextDeadline = nextMinDL
 	return emitted
 }
 
@@ -223,12 +274,12 @@ func (m *MemoryEngine) Ingest(now int64, explicitSlot string, hdrs http.Header, 
 
 	dedupeKey := ""
 	if hdrs != nil {
-		dedupeKey = strings.TrimSpace(hdrs.Get("X-Hook-Dedupe-Key"))
-		if dedupeKey == "" {
-			dedupeKey = strings.TrimSpace(hdrs.Get("X-Webhook-Idempotency-Key"))
-		}
-		if dedupeKey == "" {
-			dedupeKey = strings.TrimSpace(hdrs.Get("Idempotency-Key"))
+		if v := strings.TrimSpace(hdrs.Get("X-Hook-Dedupe-Key")); v != "" {
+			dedupeKey = "hdr:" + v
+		} else if v := strings.TrimSpace(hdrs.Get("X-Webhook-Idempotency-Key")); v != "" {
+			dedupeKey = "hdr:" + v
+		} else if v := strings.TrimSpace(hdrs.Get("Idempotency-Key")); v != "" {
+			dedupeKey = "hdr:" + v
 		}
 	}
 	if dedupeKey == "" {
@@ -251,7 +302,9 @@ func (m *MemoryEngine) Ingest(now int64, explicitSlot string, hdrs http.Header, 
 		return "deduped", normKey, true, c.State, c.Outcome, emissions, nil
 	}
 	if exists && c.State == "closed" {
+		c.SeenDedupe[dedupeToken] = true
 		if m.Barrier.Emit.OnLateArrival == "emit_exception" {
+			tokHash := sha256.Sum256([]byte(dedupeToken))
 			payload, buildErr := m.Barrier.BuildLateArrivalEnvelope(
 				m.BarrierID, normKey, c.Outcome, slot.Name, now, bodyVal, SanitizeProvenanceHeaders(hdrs),
 			)
@@ -265,7 +318,7 @@ func (m *MemoryEngine) Ingest(now int64, explicitSlot string, hdrs http.Header, 
 						"X-Hook-Correlation-Key": normKey,
 						"X-JoinHook-Outcome":     "late_arrival",
 						"X-Hook-Hop-Count":       strconv.Itoa(hop + 1),
-						"X-Hook-Dedupe-Key":      fmt.Sprintf("%s:%s:late:%d", m.BarrierID, normKey, now),
+						"X-Hook-Dedupe-Key":      fmt.Sprintf("%s:%s:late:%s:%s", m.BarrierID, normKey, slot.Name, hex.EncodeToString(tokHash[:8])),
 						"X-Hook-Ordering-Key":    normKey,
 					},
 					Payload: json.RawMessage(payload),
@@ -276,11 +329,14 @@ func (m *MemoryEngine) Ingest(now int64, explicitSlot string, hdrs http.Header, 
 	}
 
 	if !exists {
+		if m.maxCorrelations > 0 && len(m.instances) >= m.maxCorrelations {
+			return "sim_limit", normKey, false, "", "", emissions, fmt.Errorf("simulation exceeds max correlations (%d)", m.maxCorrelations)
+		}
 		c = &simCorrelation{
 			Key:         normKey,
 			State:       "open",
 			FirstSeenAt: now,
-			ExpiresAt:   now + m.Barrier.TTLSec,
+			ExpiresAt:   safeAddInt64(now, m.Barrier.TTLSec),
 			ItemsBySlot: make(map[string][]StoredSlotItem),
 			Meta:        make(map[string]SlotMeta),
 			SLAFired:    make(map[string]bool),
@@ -346,17 +402,31 @@ func (m *MemoryEngine) Ingest(now int64, explicitSlot string, hdrs http.Header, 
 		}
 		candMeta[sc.Name] = meta
 	}
-	// Evaluate ready_when in two passes so sibling $meta.<slot>.ready references stay consistent.
-	ec := m.Barrier.BuildEvalScope(candItemsBySlot, candMeta)
-	for _, sc := range m.Barrier.Slots {
-		ready, rErr := m.Barrier.ComputeSlotReady(sc, len(candItemsBySlot[sc.Name]), ec)
-		if rErr != nil {
-			return "eval_error", normKey, false, c.State, c.Outcome, emissions, rErr
+	// Evaluate ready_when to a fixed point so sibling $meta.<slot>.ready references stay consistent.
+	passes := len(m.Barrier.Slots)
+	if passes < 1 {
+		passes = 1
+	}
+	var ec expr.EvalContext
+	for pass := 0; pass < passes; pass++ {
+		ec = m.Barrier.BuildEvalScope(candItemsBySlot, candMeta)
+		changed := false
+		for _, sc := range m.Barrier.Slots {
+			ready, rErr := m.Barrier.ComputeSlotReady(sc, len(candItemsBySlot[sc.Name]), ec)
+			if rErr != nil {
+				return "eval_error", normKey, false, c.State, c.Outcome, emissions, rErr
+			}
+			meta := candMeta[sc.Name]
+			if meta.Ready != ready {
+				changed = true
+			}
+			meta.Ready = ready
+			candMeta[sc.Name] = meta
+			readyMap[sc.Name] = ready
 		}
-		meta := candMeta[sc.Name]
-		meta.Ready = ready
-		candMeta[sc.Name] = meta
-		readyMap[sc.Name] = ready
+		if !changed {
+			break
+		}
 	}
 
 	ec = m.Barrier.BuildEvalScope(candItemsBySlot, candMeta)
@@ -373,6 +443,7 @@ func (m *MemoryEngine) Ingest(now int64, explicitSlot string, hdrs http.Header, 
 	}
 
 	if !quorumMet {
+		m.noteNextDeadline(NextDeadlineAt(c.ExpiresAt, ComputeSLADeadlines(m.Barrier, c.FirstSeenAt, c.Meta, c.SLAFired)))
 		return "accepted", normKey, false, c.State, c.Outcome, emissions, nil
 	}
 
@@ -402,7 +473,8 @@ func (m *MemoryEngine) Ingest(now int64, explicitSlot string, hdrs http.Header, 
 	c.State = "closed"
 	c.Outcome = finalOutcome
 	c.CompletedAt = now
-	c.TombstoneTo = now + m.Barrier.Emit.TombstoneSec
+	c.TombstoneTo = safeAddInt64(now, m.Barrier.Emit.TombstoneSec)
+	m.noteTombstone(c.TombstoneTo)
 	return "quorum_emitted", normKey, false, c.State, c.Outcome, emissions, nil
 }
 
@@ -427,6 +499,18 @@ func (m *MemoryEngine) Status(rawKey string) (normKey string, have []string, mis
 
 // SimulateTimeline runs a virtual-clock timeline YAML/JSON script against barrierSpecBytes.
 func SimulateTimeline(barrierSpecBytes []byte, timelineBytes []byte, lim Limits) (SimReport, error) {
+	return SimulateTimelineContext(context.Background(), barrierSpecBytes, timelineBytes, lim)
+}
+
+// SimulateTimelineContext runs a virtual-clock timeline script with bounded steps,
+// correlations, offsets, emitted bytes, and context cancellation checks.
+func SimulateTimelineContext(ctx context.Context, barrierSpecBytes []byte, timelineBytes []byte, lim Limits) (SimReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SimReport{}, err
+	}
 	cb, err := Compile(barrierSpecBytes, lim)
 	if err != nil {
 		return SimReport{}, err
@@ -435,16 +519,26 @@ func SimulateTimeline(barrierSpecBytes []byte, timelineBytes []byte, lim Limits)
 	if err != nil {
 		return SimReport{}, fmt.Errorf("invalid timeline spec: %w", err)
 	}
-	tlVal, err := ir.DecodeJSON(tlCanon)
+	tlVal, err := ir.DecodeJSONStrict(tlCanon)
 	if err != nil {
 		return SimReport{}, fmt.Errorf("invalid timeline spec: %w", err)
+	}
+	if tlVal.Kind != ir.KindObject {
+		return SimReport{}, errors.New("timeline top-level must be an object")
+	}
+	if err := rejectUnknownKeys(tlVal, "timeline", "steps", "barrier", "barrier_file"); err != nil {
+		return SimReport{}, err
 	}
 	stepsVal, ok := tlVal.Get("steps")
 	if !ok || stepsVal.Kind != ir.KindArray {
 		return SimReport{}, errors.New("timeline requires steps array")
 	}
+	if len(stepsVal.Arr) > MaxSimSteps {
+		return SimReport{}, fmt.Errorf("timeline exceeds max %d steps", MaxSimSteps)
+	}
 
 	eng := NewMemoryEngine(cb, "bar_sim_01")
+	eng.maxCorrelations = MaxSimCorrelations
 	rep := SimReport{
 		BarrierName: cb.Name,
 		Passed:      true,
@@ -452,9 +546,16 @@ func SimulateTimeline(barrierSpecBytes []byte, timelineBytes []byte, lim Limits)
 	}
 
 	var curOffset int64
+	var emittedBytes int
 	for i, stepV := range stepsVal.Arr {
+		if err := ctx.Err(); err != nil {
+			return SimReport{}, err
+		}
 		if stepV.Kind != ir.KindObject {
 			return SimReport{}, fmt.Errorf("step %d must be an object", i)
+		}
+		if err := rejectUnknownKeys(stepV, fmt.Sprintf("step %d", i), "at", "op", "slot", "key", "headers", "body", "expect"); err != nil {
+			return SimReport{}, err
 		}
 		off := curOffset
 		if atV, ok := stepV.Get("at"); ok {
@@ -482,15 +583,24 @@ func SimulateTimeline(barrierSpecBytes []byte, timelineBytes []byte, lim Limits)
 		if off < curOffset {
 			return SimReport{}, fmt.Errorf("step %d time (%ds) moved backwards from %ds", i, off, curOffset)
 		}
+		if off > MaxSimOffsetSec {
+			return SimReport{}, fmt.Errorf("step %d offset (%ds) exceeds max simulation span (%ds)", i, off, MaxSimOffsetSec)
+		}
 		curOffset = off
-		simNow := BaseSimEpoch + off
+		simNow := safeAddInt64(BaseSimEpoch, off)
 
 		op := "ingest"
-		if opV, ok := stepV.Get("op"); ok && opV.Kind == ir.KindString {
+		if opV, ok := stepV.Get("op"); ok {
+			if opV.Kind != ir.KindString {
+				return SimReport{}, fmt.Errorf("step %d op must be a string", i)
+			}
 			op = strings.TrimSpace(opV.Str)
 		}
 		slotName := ""
-		if sv, ok := stepV.Get("slot"); ok && sv.Kind == ir.KindString {
+		if sv, ok := stepV.Get("slot"); ok {
+			if sv.Kind != ir.KindString {
+				return SimReport{}, fmt.Errorf("step %d slot must be a string", i)
+			}
 			slotName = strings.TrimSpace(sv.Str)
 		}
 		rawKey := ""
@@ -505,12 +615,16 @@ func SimulateTimeline(barrierSpecBytes []byte, timelineBytes []byte, lim Limits)
 		if rawKey != "" {
 			hdrs.Set(cb.KeyHeader, rawKey)
 		}
-		if hv, ok := stepV.Get("headers"); ok && hv.Kind == ir.KindObject {
+		if hv, ok := stepV.Get("headers"); ok {
+			if hv.Kind != ir.KindObject {
+				return SimReport{}, fmt.Errorf("step %d headers must be an object", i)
+			}
 			for _, f := range hv.Fields {
 				s, sErr := f.Val.ScalarString()
-				if sErr == nil {
-					hdrs.Set(f.Key, s)
+				if sErr != nil {
+					return SimReport{}, fmt.Errorf("step %d header %q must be a scalar", i, f.Key)
 				}
+				hdrs.Set(f.Key, s)
 			}
 		}
 
@@ -574,6 +688,13 @@ func SimulateTimeline(barrierSpecBytes []byte, timelineBytes []byte, lim Limits)
 			}
 		default:
 			return SimReport{}, fmt.Errorf("step %d unsupported op %q", i, op)
+		}
+
+		for _, em := range trace.Emissions {
+			emittedBytes += len(em.Payload)
+			if emittedBytes > MaxSimEmittedBytes {
+				return SimReport{}, fmt.Errorf("simulation emitted payload exceeds %d bytes", MaxSimEmittedBytes)
+			}
 		}
 
 		if expV, ok := stepV.Get("expect"); ok {

@@ -28,25 +28,31 @@ func NormalizeToJSON(raw []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: empty spec", ErrInvalidSpec)
 	}
 
-	// Fast path: strict JSON.
+	// Fast path: strict JSON (rejecting duplicate object keys).
 	if trimmed[0] == '{' || trimmed[0] == '[' {
-		if val, err := ir.DecodeJSON(trimmed); err == nil {
+		val, err := ir.DecodeJSONStrict(trimmed)
+		if err == nil {
 			return ir.EncodeJSON(val, false)
+		}
+		if errors.Is(err, ir.ErrDuplicateKey) {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
 		}
 	}
 
-	// Try JSONC (strip comments & trailing commas) if first non-comment char is '{' or '['.
-	stripped, err := stripJSONCCommentsAndTrailingCommas(trimmed)
-	if err != nil {
-		return nil, err
-	}
-	strippedTrimmed := bytes.TrimSpace(stripped)
-	if len(strippedTrimmed) > 0 && (strippedTrimmed[0] == '{' || strippedTrimmed[0] == '[') {
-		val, err := ir.DecodeJSON(strippedTrimmed)
+	// Try JSONC (strip comments & trailing commas) only when input starts with '{' or '[' after comments.
+	if looksLikeJSONC(trimmed) {
+		stripped, err := stripJSONCCommentsAndTrailingCommas(trimmed)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
+			return nil, err
 		}
-		return ir.EncodeJSON(val, false)
+		strippedTrimmed := bytes.TrimSpace(stripped)
+		if len(strippedTrimmed) > 0 && (strippedTrimmed[0] == '{' || strippedTrimmed[0] == '[') {
+			val, err := ir.DecodeJSONStrict(strippedTrimmed)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrInvalidSpec, err)
+			}
+			return ir.EncodeJSON(val, false)
+		}
 	}
 
 	// Otherwise parse zero-float YAML subset into ir.Value and serialize to canonical JSON.
@@ -55,6 +61,51 @@ func NormalizeToJSON(raw []byte) ([]byte, error) {
 		return nil, err
 	}
 	return ir.EncodeJSON(val, false)
+}
+
+func looksLikeJSONC(src []byte) bool {
+	i := 0
+	for i < len(src) {
+		c := src[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			i++
+			continue
+		}
+		if c == '#' {
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(src) {
+			if src[i+1] == '/' {
+				i += 2
+				for i < len(src) && src[i] != '\n' {
+					i++
+				}
+				continue
+			}
+			if src[i+1] == '*' {
+				i += 2
+				closed := false
+				for i+1 < len(src) {
+					if src[i] == '*' && src[i+1] == '/' {
+						i += 2
+						closed = true
+						break
+					}
+					i++
+				}
+				if !closed {
+					// Pass to stripJSONCCommentsAndTrailingCommas so leading unterminated /* triggers ErrInvalidSpec.
+					return true
+				}
+				continue
+			}
+		}
+		return c == '{' || c == '['
+	}
+	return false
 }
 
 func stripJSONCCommentsAndTrailingCommas(src []byte) ([]byte, error) {
@@ -205,7 +256,8 @@ func canOpenYAMLQuote(line string, idx int) bool {
 		return true
 	}
 	prev := line[idx-1]
-	return prev == ' ' || prev == '\t' || prev == ':' || prev == '-' || prev == '[' || prev == ','
+	return prev == ' ' || prev == '\t' || prev == ':' || prev == '-' || prev == '[' || prev == ',' ||
+		prev == '{' || prev == '(' || prev == '=' || prev == '!'
 }
 
 func stripYAMLInlineComment(line string) string {
@@ -294,7 +346,7 @@ func parseYAMLSeq(lines []yamlLine, pos int, baseIndent int, depth int) (ir.Valu
 			if cErr != nil {
 				return ir.Value{}, pos, fmt.Errorf("%w: line %d: %v", ErrInvalidSpec, lineNo, cErr)
 			}
-			elem, err := ir.DecodeJSON(cleanRest)
+			elem, err := ir.DecodeJSONStrict(cleanRest)
 			if err != nil {
 				return ir.Value{}, pos, fmt.Errorf("%w: line %d: %v", ErrInvalidSpec, lineNo, err)
 			}
@@ -380,12 +432,11 @@ func parseYAMLMap(lines []yamlLine, pos int, baseIndent int, depth int) (ir.Valu
 				return ir.Value{}, pos, err
 			}
 		}
-		if existing, dup := index[key]; dup {
-			fields[existing] = ir.Field{Key: key, Val: val}
-		} else {
-			index[key] = len(fields)
-			fields = append(fields, ir.Field{Key: key, Val: val})
+		if _, dup := index[key]; dup {
+			return ir.Value{}, pos, fmt.Errorf("%w: duplicate key %q in YAML mapping at line %d", ErrInvalidSpec, key, lineNo)
 		}
+		index[key] = len(fields)
+		fields = append(fields, ir.Field{Key: key, Val: val})
 	}
 	return ir.Object(fields), pos, nil
 }
@@ -454,7 +505,7 @@ func parseYAMLScalarOrInline(raw string, lineNo int) (ir.Value, error) {
 		if err != nil {
 			return ir.Value{}, fmt.Errorf("%w: line %d: %v", ErrInvalidSpec, lineNo, err)
 		}
-		val, err := ir.DecodeJSON(clean)
+		val, err := ir.DecodeJSONStrict(clean)
 		if err != nil {
 			return ir.Value{}, fmt.Errorf("%w: line %d: %v", ErrInvalidSpec, lineNo, err)
 		}
@@ -491,6 +542,8 @@ func parseYAMLScalarOrInline(raw string, lineNo int) (ir.Value, error) {
 		return ir.String(b.String()), nil
 	}
 	switch s {
+	case "|", "|-", "|+", ">", ">-", ">+":
+		return ir.Value{}, fmt.Errorf("%w: YAML block scalars (%s) are not supported at line %d", ErrInvalidSpec, s, lineNo)
 	case "null", "~":
 		return ir.Null(), nil
 	case "true":

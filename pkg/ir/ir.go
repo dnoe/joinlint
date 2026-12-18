@@ -20,6 +20,7 @@ const (
 
 var (
 	ErrInvalidJSON    = errors.New("invalid JSON document")
+	ErrDuplicateKey   = errors.New("duplicate JSON object key")
 	ErrMaxDepth       = errors.New("JSON nesting exceeds maximum depth")
 	ErrOutputTooLarge = errors.New("output exceeds size limit")
 )
@@ -221,7 +222,17 @@ func Equal(a, b Value) bool {
 }
 
 // DecodeJSON parses a JSON document into an ordered, exact-decimal Value tree.
+// Duplicate object keys overwrite earlier keys (RFC 8259 last-key-wins) for inbound payloads.
 func DecodeJSON(raw []byte) (Value, error) {
+	return decodeJSON(raw, false)
+}
+
+// DecodeJSONStrict parses a JSON document like DecodeJSON but rejects duplicate object keys.
+func DecodeJSONStrict(raw []byte) (Value, error) {
+	return decodeJSON(raw, true)
+}
+
+func decodeJSON(raw []byte, rejectDupes bool) (Value, error) {
 	trimmed := bytes.TrimSpace(raw)
 	trimmed = bytes.TrimPrefix(trimmed, []byte{0xEF, 0xBB, 0xBF})
 	trimmed = bytes.TrimSpace(trimmed)
@@ -230,7 +241,7 @@ func DecodeJSON(raw []byte) (Value, error) {
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
-	val, err := decodeNode(dec, 0)
+	val, err := decodeNode(dec, 0, rejectDupes)
 	if err != nil {
 		return Value{}, err
 	}
@@ -240,7 +251,7 @@ func DecodeJSON(raw []byte) (Value, error) {
 	return val, nil
 }
 
-func decodeNode(dec *json.Decoder, depth int) (Value, error) {
+func decodeNode(dec *json.Decoder, depth int, rejectDupes bool) (Value, error) {
 	if depth > MaxDepth {
 		return Value{}, ErrMaxDepth
 	}
@@ -248,10 +259,10 @@ func decodeNode(dec *json.Decoder, depth int) (Value, error) {
 	if err != nil {
 		return Value{}, fmt.Errorf("%w: %v", ErrInvalidJSON, err)
 	}
-	return decodeFromToken(dec, tok, depth)
+	return decodeFromToken(dec, tok, depth, rejectDupes)
 }
 
-func decodeFromToken(dec *json.Decoder, tok json.Token, depth int) (Value, error) {
+func decodeFromToken(dec *json.Decoder, tok json.Token, depth int, rejectDupes bool) (Value, error) {
 	switch t := tok.(type) {
 	case nil:
 		return Null(), nil
@@ -269,7 +280,7 @@ func decodeFromToken(dec *json.Decoder, tok json.Token, depth int) (Value, error
 		case '[':
 			items := make([]Value, 0)
 			for dec.More() {
-				elem, err := decodeNode(dec, depth+1)
+				elem, err := decodeNode(dec, depth+1, rejectDupes)
 				if err != nil {
 					return Value{}, err
 				}
@@ -292,11 +303,14 @@ func decodeFromToken(dec *json.Decoder, tok json.Token, depth int) (Value, error
 				if !ok {
 					return Value{}, fmt.Errorf("%w: object key must be string", ErrInvalidJSON)
 				}
-				val, err := decodeNode(dec, depth+1)
+				val, err := decodeNode(dec, depth+1, rejectDupes)
 				if err != nil {
 					return Value{}, err
 				}
 				if existingIdx, dup := index[key]; dup {
+					if rejectDupes {
+						return Value{}, fmt.Errorf("%w: %w: %q", ErrInvalidJSON, ErrDuplicateKey, key)
+					}
 					fields[existingIdx] = Field{Key: key, Val: val}
 				} else {
 					index[key] = len(fields)

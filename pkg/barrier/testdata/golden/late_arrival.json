@@ -5,7 +5,7 @@
   "emitted_at": 1797000130,
   "headers": {
     "X-Hook-Correlation-Key": "20",
-    "X-Hook-Dedupe-Key": "bar_golden_02:20:late:1797000130",
+    "X-Hook-Dedupe-Key": "bar_golden_02:20:late:invoice:6cac463bc92d0507",
     "X-Hook-Hop-Count": "1",
     "X-Hook-Ordering-Key": "20",
     "X-JoinHook-Outcome": "late_arrival"

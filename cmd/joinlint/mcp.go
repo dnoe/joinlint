@@ -3,13 +3,20 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/dnoe/joinlint/pkg/barrier"
 )
+
+const maxMCPMessageBytes = 2 * 1024 * 1024
+
+var errMCPRequestTooLarge = errors.New("request too large")
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -42,14 +49,61 @@ func newMCPResult(id json.RawMessage, res any) rpcResponse {
 	}
 }
 
+func readBoundedLine(br *bufio.Reader, limit int) ([]byte, error) {
+	var buf []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(buf)+len(frag) > limit {
+			// Drain remaining bytes until newline or EOF so the stdio MCP server stays alive.
+			if errors.Is(err, bufio.ErrBufferFull) {
+				for errors.Is(err, bufio.ErrBufferFull) {
+					_, err = br.ReadSlice('\n')
+				}
+			}
+			if err != nil && !errors.Is(err, io.EOF) {
+				return nil, err
+			}
+			return nil, errMCPRequestTooLarge
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return buf, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			if len(buf) == 0 {
+				return nil, io.EOF
+			}
+			return buf, nil
+		}
+		return nil, err
+	}
+}
+
 func serveMCP(r io.Reader, w io.Writer) error {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
+	br := bufio.NewReaderSize(r, 64*1024)
 	enc := json.NewEncoder(w)
 	enc.SetEscapeHTML(false)
 
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	for {
+		rawLine, err := readBoundedLine(br, maxMCPMessageBytes)
+		if errors.Is(err, errMCPRequestTooLarge) {
+			_ = enc.Encode(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage("null"),
+				Error:   &rpcError{Code: -32600, Message: "request too large (exceeds 2 MiB)"},
+			})
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		line := strings.TrimSpace(string(rawLine))
 		if line == "" {
 			continue
 		}
@@ -94,7 +148,6 @@ func serveMCP(r io.Reader, w io.Writer) error {
 			return err
 		}
 	}
-	return scanner.Err()
 }
 
 func handleMCPRequest(req rpcRequest) rpcResponse {
@@ -122,6 +175,7 @@ func handleMCPRequest(req rpcRequest) rpcResponse {
 						"type": "object",
 						"properties": map[string]any{
 							"barrier":            map[string]any{"type": "string", "description": "Barrier spec in YAML, JSON, or JSONC"},
+							"plan":               map[string]any{"type": "string", "enum": []string{"sandbox", "pro", "scale", "unlimited"}, "description": "Optional JoinHook plan limits preset"},
 							"require_target_url": map[string]any{"type": "boolean", "description": "Whether emit.target_url is required"},
 						},
 						"required": []string{"barrier"},
@@ -147,6 +201,7 @@ func handleMCPRequest(req rpcRequest) rpcResponse {
 						"properties": map[string]any{
 							"barrier":  map[string]any{"type": "string", "description": "Barrier spec in YAML or JSON"},
 							"timeline": map[string]any{"type": "string", "description": "Timeline YAML or JSON containing steps"},
+							"plan":     map[string]any{"type": "string", "enum": []string{"sandbox", "pro", "scale", "unlimited"}, "description": "Optional JoinHook plan limits preset"},
 						},
 						"required": []string{"barrier", "timeline"},
 					},
@@ -214,7 +269,20 @@ func dispatchMCPTool(name string, args map[string]json.RawMessage) (string, bool
 				return fmt.Sprintf("invalid require_target_url argument: %v", err), true
 			}
 		}
-		cb, err := barrier.Compile([]byte(barrierSrc), barrier.UnlimitedLimits(reqTarget))
+		planName := "unlimited"
+		if rawPlan, ok := args["plan"]; ok && len(bytes.TrimSpace(rawPlan)) > 0 {
+			if err := json.Unmarshal(rawPlan, &planName); err != nil {
+				return fmt.Sprintf("invalid plan argument: %v", err), true
+			}
+		}
+		if strings.ToLower(strings.TrimSpace(planName)) != "" && strings.ToLower(strings.TrimSpace(planName)) != "unlimited" {
+			reqTarget = true
+		}
+		lim, err := barrier.LimitsForPlan(planName, reqTarget)
+		if err != nil {
+			return err.Error(), true
+		}
+		cb, err := barrier.Compile([]byte(barrierSrc), lim)
 		if err != nil {
 			return err.Error(), true
 		}
@@ -276,7 +344,19 @@ func dispatchMCPTool(name string, args map[string]json.RawMessage) (string, bool
 		if err := json.Unmarshal(rawTL, &timelineSrc); err != nil {
 			return fmt.Sprintf("invalid timeline argument: %v", err), true
 		}
-		rep, err := barrier.SimulateTimeline([]byte(barrierSrc), []byte(timelineSrc), barrier.UnlimitedLimits(false))
+		planName := "unlimited"
+		if rawPlan, ok := args["plan"]; ok && len(bytes.TrimSpace(rawPlan)) > 0 {
+			if err := json.Unmarshal(rawPlan, &planName); err != nil {
+				return fmt.Sprintf("invalid plan argument: %v", err), true
+			}
+		}
+		lim, err := barrier.LimitsForPlan(planName, false)
+		if err != nil {
+			return err.Error(), true
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		rep, err := barrier.SimulateTimelineContext(ctx, []byte(barrierSrc), []byte(timelineSrc), lim)
 		if err != nil {
 			return err.Error(), true
 		}

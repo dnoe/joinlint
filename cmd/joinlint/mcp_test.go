@@ -102,3 +102,39 @@ func TestMCPAllToolsErrorsAndIDValidation(t *testing.T) {
 		t.Fatalf("expected -32601 for unknown method, got %s", outLines[7])
 	}
 }
+
+func TestMCPOversizedLineDrainedAndCLIPlanJSON(t *testing.T) {
+	// NIT-884: >2 MiB line returns -32600 without killing serveMCP; subsequent ping succeeds.
+	huge := `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"pad":"` + strings.Repeat("x", maxMCPMessageBytes+1024) + `"}}` + "\n"
+	followUp := `{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}` + "\n"
+	var out bytes.Buffer
+	if err := serveMCP(strings.NewReader(huge+followUp), &out); err != nil {
+		t.Fatalf("serveMCP exited on oversized line: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d: %s", len(lines), out.String())
+	}
+	var errResp rpcResponse
+	_ = json.Unmarshal([]byte(lines[0]), &errResp)
+	if errResp.Error == nil || errResp.Error.Code != -32600 {
+		t.Fatalf("expected -32600 for >2MiB line, got %s", lines[0])
+	}
+	var okResp rpcResponse
+	_ = json.Unmarshal([]byte(lines[1]), &okResp)
+	if okResp.Error != nil || string(okResp.ID) != "2" {
+		t.Fatalf("expected follow-up ping id=2 success, got %s", lines[1])
+	}
+
+	// NIT-884: runValidate --plan sandbox --json rejects example 3-way spec (reconcile/many) on stdout JSON.
+	specPath := filepath.Join("..", "..", "examples", "procure-to-pay-3way.yaml")
+	var vOut, vErr bytes.Buffer
+	code := run([]string{"validate", "--plan", "sandbox", "--json", specPath}, nil, &vOut, &vErr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for sandbox plan on 3-way spec")
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(vOut.Bytes(), &parsed); err != nil || parsed["valid"] != false {
+		t.Fatalf("expected valid:false JSON on stdout, got %q err=%v", vOut.String(), err)
+	}
+}

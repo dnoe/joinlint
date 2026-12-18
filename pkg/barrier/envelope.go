@@ -2,6 +2,7 @@ package barrier
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -377,8 +378,18 @@ func TargetEndpointForOutcome(b *CompiledBarrier, outcome string) string {
 	}
 }
 
+func safeAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
 func ComputeSLADeadlines(b *CompiledBarrier, firstSeenAt int64, meta map[string]SlotMeta, slaFired map[string]bool) map[string]int64 {
-	deadlines := make(map[string]int64)
+	var deadlines map[string]int64
 	for _, sc := range b.Slots {
 		if sc.SLA == nil {
 			continue
@@ -396,7 +407,10 @@ func ComputeSLADeadlines(b *CompiledBarrier, firstSeenAt int64, meta map[string]
 			anchorTS = am.FirstAt
 		}
 		if anchorTS > 0 {
-			deadlines[sc.Name] = anchorTS + sc.SLA.TimeoutSec
+			if deadlines == nil {
+				deadlines = make(map[string]int64)
+			}
+			deadlines[sc.Name] = safeAddInt64(anchorTS, sc.SLA.TimeoutSec)
 		}
 	}
 	return deadlines

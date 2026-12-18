@@ -99,4 +99,50 @@ dotfive: .5
 	if !strings.Contains(string(cj), `"arr":[1,2]`) {
 		t.Fatalf("unexpected JSONC canonical output: %s", cj)
 	}
+
+	// 5. NIT-909: YAML scalars/strings with /* globs, inline JSON/expressions with # or :
+	yamlSpecial := `
+name: /*-matcher
+desc: Handle /v1/* webhooks
+match: '$.topic == "orders/*"'
+check: coalesce("a # b", $.x) == "a # b"
+body: {"note #1": "ok", "url": "https://a:b"}
+rules:
+  - $.msg=="err: timeout #1"
+`
+	cspec, err := NormalizeToJSON([]byte(yamlSpecial))
+	if err != nil {
+		t.Fatalf("NIT-909 YAML special chars failed: %v", err)
+	}
+	vSpec, err := ir.DecodeJSONStrict(cspec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := vSpec.Get("match"); m.Str != `$.topic == "orders/*"` {
+		t.Fatalf("got match=%q", m.Str)
+	}
+	if chk, _ := vSpec.Get("check"); chk.Str != `coalesce("a # b", $.x) == "a # b"` {
+		t.Fatalf("got check=%q", chk.Str)
+	}
+	if bodyV, _ := vSpec.Get("body"); bodyV.Kind != ir.KindObject {
+		t.Fatalf("got body=%+v", bodyV)
+	} else if noteV, _ := bodyV.Get("note #1"); noteV.Str != "ok" {
+		t.Fatalf("got note #1=%q", noteV.Str)
+	}
+	if rulesV, _ := vSpec.Get("rules"); rulesV.Kind != ir.KindArray || len(rulesV.Arr) != 1 || rulesV.Arr[0].Kind != ir.KindString || rulesV.Arr[0].Str != `$.msg=="err: timeout #1"` {
+		t.Fatalf("unexpected rules=%+v", rulesV)
+	}
+
+	// 6. NIT-905: duplicate keys & block scalars rejected cleanly
+	for _, bad := range []string{
+		"name: a\nname: b\n",
+		`{"name":"a","name":"b"}`,
+		"{// c\n\"a\":1,\"a\":2,}",
+		"description: |\n  hello\n",
+		"description: >-\n  hello\n",
+	} {
+		if _, err := NormalizeToJSON([]byte(bad)); !errors.Is(err, ErrInvalidSpec) {
+			t.Fatalf("expected ErrInvalidSpec for %q, got %v", bad, err)
+		}
+	}
 }

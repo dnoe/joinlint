@@ -58,15 +58,20 @@ type Program struct {
 	raw    string
 	root   node
 	idents []string
+	paths  []jsonpath.CompiledPath
 }
 
 func (p *Program) Source() string   { return p.raw }
 func (p *Program) Idents() []string { return append([]string(nil), p.idents...) }
+func (p *Program) Paths() []jsonpath.CompiledPath {
+	return append([]jsonpath.CompiledPath(nil), p.paths...)
+}
 func (p *Program) Evaluate(ec EvalContext) (ir.Value, error) {
 	if p == nil || p.root == nil {
 		return ir.Null(), nil
 	}
-	return p.root.eval(ec, 0)
+	v, _, err := evalExprNode(p.root, ec, 0)
+	return v, err
 }
 
 func (p *Program) EvaluateBool(ec EvalContext) (bool, error) {
@@ -98,7 +103,9 @@ func Compile(src string) (*Program, error) {
 	seen := make(map[string]bool)
 	var idents []string
 	collectIdents(root, seen, &idents)
-	return &Program{raw: trimmed, root: root, idents: idents}, nil
+	var paths []jsonpath.CompiledPath
+	collectPaths(root, &paths)
+	return &Program{raw: trimmed, root: root, idents: idents, paths: paths}, nil
 }
 
 type tokKind int
@@ -421,18 +428,41 @@ func (n *pathNode) evalSeq(ec EvalContext) ([]ir.Value, error) {
 
 type notNode struct{ inner node }
 
+func evalExprNode(n node, ec EvalContext, depth int) (ir.Value, bool, error) {
+	switch x := n.(type) {
+	case *notNode:
+		return x.eval3(ec, depth)
+	case *chainLogicNode:
+		return x.eval3(ec, depth)
+	case *cmpNode:
+		return x.eval3(ec, depth)
+	default:
+		v, err := n.eval(ec, depth)
+		return v, false, err
+	}
+}
+
 func (n *notNode) eval(ec EvalContext, depth int) (ir.Value, error) {
+	v, _, err := n.eval3(ec, depth)
+	return v, err
+}
+
+func (n *notNode) eval3(ec EvalContext, depth int) (ir.Value, bool, error) {
 	if depth >= MaxCallDepth {
-		return ir.Null(), fmt.Errorf("%w: max expression depth exceeded", ErrEval)
+		return ir.Null(), false, fmt.Errorf("%w: max expression depth exceeded", ErrEval)
 	}
 	if err := ec.Budget.Step(); err != nil {
-		return ir.Null(), err
+		return ir.Null(), false, err
 	}
-	v, err := n.inner.eval(ec, depth+1)
+	v, unk, err := evalExprNode(n.inner, ec, depth+1)
 	if err != nil {
-		return ir.Null(), err
+		return ir.Null(), false, err
 	}
-	return ir.Bool(!truthy(v)), nil
+	if unk {
+		// Propagate three-valued unknown across negation so !(null < x) never evaluates to true.
+		return ir.Null(), true, nil
+	}
+	return ir.Bool(!truthy(v)), false, nil
 }
 
 type chainLogicNode struct {
@@ -441,27 +471,42 @@ type chainLogicNode struct {
 }
 
 func (n *chainLogicNode) eval(ec EvalContext, depth int) (ir.Value, error) {
+	v, _, err := n.eval3(ec, depth)
+	return v, err
+}
+
+func (n *chainLogicNode) eval3(ec EvalContext, depth int) (ir.Value, bool, error) {
 	if depth >= MaxCallDepth {
-		return ir.Null(), fmt.Errorf("%w: max expression depth exceeded", ErrEval)
+		return ir.Null(), false, fmt.Errorf("%w: max expression depth exceeded", ErrEval)
 	}
 	if err := ec.Budget.Step(); err != nil {
-		return ir.Null(), err
+		return ir.Null(), false, err
 	}
-	var last bool
+	hasUnknown := false
 	for _, term := range n.terms {
-		v, err := term.eval(ec, depth+1)
+		v, unk, err := evalExprNode(term, ec, depth+1)
 		if err != nil {
-			return ir.Null(), err
+			return ir.Null(), false, err
 		}
-		last = truthy(v)
-		if n.op == tokAnd && !last {
-			return ir.Bool(false), nil
+		if unk {
+			hasUnknown = true
+			continue
 		}
-		if n.op == tokOr && last {
-			return ir.Bool(true), nil
+		t := truthy(v)
+		if n.op == tokAnd && !t {
+			return ir.Bool(false), false, nil
+		}
+		if n.op == tokOr && t {
+			return ir.Bool(true), false, nil
 		}
 	}
-	return ir.Bool(last), nil
+	if hasUnknown {
+		return ir.Null(), true, nil
+	}
+	if n.op == tokAnd {
+		return ir.Bool(true), false, nil
+	}
+	return ir.Bool(false), false, nil
 }
 
 type cmpNode struct {
@@ -470,25 +515,81 @@ type cmpNode struct {
 }
 
 func (n *cmpNode) eval(ec EvalContext, depth int) (ir.Value, error) {
+	v, _, err := n.eval3(ec, depth)
+	return v, err
+}
+
+func (n *cmpNode) eval3(ec EvalContext, depth int) (ir.Value, bool, error) {
 	if depth >= MaxCallDepth {
-		return ir.Null(), fmt.Errorf("%w: max expression depth exceeded", ErrEval)
+		return ir.Null(), false, fmt.Errorf("%w: max expression depth exceeded", ErrEval)
 	}
 	if err := ec.Budget.Step(); err != nil {
-		return ir.Null(), err
+		return ir.Null(), false, err
 	}
-	lv, err := n.left.eval(ec, depth+1)
+	lr, lv, lNull, lNum, err := evalOperandForCmp(n.left, ec, depth+1, n.op == tokEq || n.op == tokNeq)
 	if err != nil {
-		return ir.Null(), err
+		return ir.Null(), false, err
 	}
-	rv, err := n.right.eval(ec, depth+1)
+	rr, rv, rNull, rNum, err := evalOperandForCmp(n.right, ec, depth+1, n.op == tokEq || n.op == tokNeq)
 	if err != nil {
-		return ir.Null(), err
+		return ir.Null(), false, err
 	}
-	res, err := compareValues(n.op, lv, rv)
-	if err != nil {
-		return ir.Null(), err
+	if n.op == tokEq || n.op == tokNeq {
+		eq := false
+		if lNull || rNull {
+			eq = lNull && rNull
+		} else if lr != nil && rr != nil && (lNum || rNum) {
+			eq = lr.Cmp(rr) == 0
+		} else if lr != nil && lNum && rv.Kind == ir.KindString {
+			if decimal.ValidateJSONNumber(rv.Str) == nil {
+				if parsed, pErr := decimal.Parse(rv.Str); pErr == nil {
+					eq = lr.Cmp(parsed) == 0
+				}
+			}
+		} else if rr != nil && rNum && lv.Kind == ir.KindString {
+			if decimal.ValidateJSONNumber(lv.Str) == nil {
+				if parsed, pErr := decimal.Parse(lv.Str); pErr == nil {
+					eq = parsed.Cmp(rr) == 0
+				}
+			}
+		} else {
+			eq = ir.Equal(lv, rv)
+		}
+		if n.op == tokNeq {
+			return ir.Bool(!eq), false, nil
+		}
+		return ir.Bool(eq), false, nil
 	}
-	return ir.Bool(res), nil
+	if lNull || rNull {
+		return ir.Null(), true, nil
+	}
+	if lr == nil {
+		var rErr error
+		lr, rErr = toRat(lv)
+		if rErr != nil {
+			return ir.Null(), false, rErr
+		}
+	}
+	if rr == nil {
+		var rErr error
+		rr, rErr = toRat(rv)
+		if rErr != nil {
+			return ir.Null(), false, rErr
+		}
+	}
+	cmp := lr.Cmp(rr)
+	switch n.op {
+	case tokLt:
+		return ir.Bool(cmp < 0), false, nil
+	case tokLte:
+		return ir.Bool(cmp <= 0), false, nil
+	case tokGt:
+		return ir.Bool(cmp > 0), false, nil
+	case tokGte:
+		return ir.Bool(cmp >= 0), false, nil
+	default:
+		return ir.Null(), false, fmt.Errorf("%w: unknown comparison operator", ErrEval)
+	}
 }
 
 type callNode struct {
@@ -524,23 +625,9 @@ func (n *callNode) eval(ec EvalContext, depth int) (ir.Value, error) {
 		}
 		return ir.MustInt64(int64(len(items))), nil
 	case "sum":
-		items, err := evalArgSequence(n.args[0], ec, depth+1)
+		acc, err := evalSumRat(n.args[0], ec, depth+1)
 		if err != nil {
 			return ir.Null(), err
-		}
-		acc := new(big.Rat)
-		for _, it := range items {
-			if it.Kind == ir.KindNull {
-				continue
-			}
-			r, err := toRat(it)
-			if err != nil {
-				return ir.Null(), fmt.Errorf("%w: sum() element %v", ErrEval, err)
-			}
-			acc.Add(acc, r)
-			if err := decimal.ValidateRat(acc); err != nil {
-				return ir.Null(), err
-			}
 		}
 		num, err := decimal.FormatNormalized(acc, decimal.MaxScale)
 		if err != nil {
@@ -548,36 +635,11 @@ func (n *callNode) eval(ec EvalContext, depth int) (ir.Value, error) {
 		}
 		return ir.Number(num.String())
 	case "min", "max":
-		var vals []ir.Value
-		if len(n.args) == 1 {
-			var err error
-			vals, err = evalArgSequence(n.args[0], ec, depth+1)
-			if err != nil {
-				return ir.Null(), err
-			}
-		} else {
-			for _, a := range n.args {
-				v, err := a.eval(ec, depth+1)
-				if err != nil {
-					return ir.Null(), err
-				}
-				vals = append(vals, v)
-			}
+		best, isNull, err := evalMinMaxRat(n.name, n.args, ec, depth+1)
+		if err != nil {
+			return ir.Null(), err
 		}
-		var best *big.Rat
-		for _, it := range vals {
-			if it.Kind == ir.KindNull {
-				continue
-			}
-			r, err := toRat(it)
-			if err != nil {
-				return ir.Null(), fmt.Errorf("%w: %s() element %v", ErrEval, n.name, err)
-			}
-			if best == nil || (n.name == "min" && r.Cmp(best) < 0) || (n.name == "max" && r.Cmp(best) > 0) {
-				best = r
-			}
-		}
-		if best == nil {
+		if isNull {
 			return ir.Null(), nil
 		}
 		num, err := decimal.FormatNormalized(best, decimal.MaxScale)
@@ -586,47 +648,22 @@ func (n *callNode) eval(ec EvalContext, depth int) (ir.Value, error) {
 		}
 		return ir.Number(num.String())
 	case "abs", "dec_abs":
-		v, err := n.args[0].eval(ec, depth+1)
-		if err != nil {
-			return ir.Null(), err
-		}
-		r, err := toRat(v)
+		r, isNull, err := evalRat(n.args[0], ec, depth+1)
 		if err != nil {
 			return ir.Null(), fmt.Errorf("%w: %s(): %v", ErrEval, n.name, err)
 		}
-		r.Abs(r)
+		if isNull {
+			return ir.Null(), fmt.Errorf("%w: %s(): expected decimal or number, got null", ErrEval, n.name)
+		}
+		r = new(big.Rat).Abs(r)
 		num, err := decimal.FormatNormalized(r, decimal.MaxScale)
 		if err != nil {
 			return ir.Null(), err
 		}
 		return ir.Number(num.String())
 	case "dec_add", "dec_sub", "dec_mul":
-		av, err := n.args[0].eval(ec, depth+1)
+		out, err := evalArithRat(n.name, n.args[0], n.args[1], ec, depth+1)
 		if err != nil {
-			return ir.Null(), err
-		}
-		bv, err := n.args[1].eval(ec, depth+1)
-		if err != nil {
-			return ir.Null(), err
-		}
-		ar, err := toRat(av)
-		if err != nil {
-			return ir.Null(), err
-		}
-		br, err := toRat(bv)
-		if err != nil {
-			return ir.Null(), err
-		}
-		var out *big.Rat
-		switch n.name {
-		case "dec_add":
-			out = decimal.Add(ar, br)
-		case "dec_sub":
-			out = decimal.Sub(ar, br)
-		case "dec_mul":
-			out = decimal.Mul(ar, br)
-		}
-		if err := decimal.ValidateRat(out); err != nil {
 			return ir.Null(), err
 		}
 		num, err := decimal.FormatNormalized(out, decimal.MaxScale)
@@ -634,22 +671,40 @@ func (n *callNode) eval(ec EvalContext, depth int) (ir.Value, error) {
 			return ir.Null(), err
 		}
 		return ir.Number(num.String())
+	case "dec_eq", "dec_cmp":
+		ar, aNull, err := evalRatAllowNull(n.args[0], ec, depth+1)
+		if err != nil {
+			return ir.Null(), err
+		}
+		br, bNull, err := evalRatAllowNull(n.args[1], ec, depth+1)
+		if err != nil {
+			return ir.Null(), err
+		}
+		if aNull || bNull {
+			if n.name == "dec_eq" {
+				return ir.Bool(false), nil
+			}
+			return ir.Null(), nil
+		}
+		c := ar.Cmp(br)
+		if n.name == "dec_eq" {
+			return ir.Bool(c == 0), nil
+		}
+		return ir.MustInt64(int64(c)), nil
 	case "dec_div":
-		av, err := n.args[0].eval(ec, depth+1)
+		ar, aNull, err := evalRat(n.args[0], ec, depth+1)
 		if err != nil {
 			return ir.Null(), err
 		}
-		bv, err := n.args[1].eval(ec, depth+1)
+		if aNull {
+			return ir.Null(), fmt.Errorf("%w: expected decimal or number, got null", ErrEval)
+		}
+		br, bNull, err := evalRat(n.args[1], ec, depth+1)
 		if err != nil {
 			return ir.Null(), err
 		}
-		ar, err := toRat(av)
-		if err != nil {
-			return ir.Null(), err
-		}
-		br, err := toRat(bv)
-		if err != nil {
-			return ir.Null(), err
+		if bNull {
+			return ir.Null(), fmt.Errorf("%w: expected decimal or number, got null", ErrEval)
 		}
 		scale := 6
 		mode := decimal.RoundHalfUp
@@ -689,13 +744,12 @@ func (n *callNode) eval(ec EvalContext, depth int) (ir.Value, error) {
 		}
 		return ir.Number(num.String())
 	case "dec_round":
-		xv, err := n.args[0].eval(ec, depth+1)
+		xr, xNull, err := evalRat(n.args[0], ec, depth+1)
 		if err != nil {
 			return ir.Null(), err
 		}
-		xr, err := toRat(xv)
-		if err != nil {
-			return ir.Null(), err
+		if xNull {
+			return ir.Null(), fmt.Errorf("%w: expected decimal or number, got null", ErrEval)
 		}
 		sv, err := n.args[1].eval(ec, depth+1)
 		if err != nil {
@@ -800,6 +854,63 @@ func (n *callNode) eval(ec EvalContext, depth int) (ir.Value, error) {
 		default:
 			return ir.Null(), fmt.Errorf("%w: len() unsupported kind %s", ErrEval, v.Kind)
 		}
+	case "concat":
+		var b strings.Builder
+		for _, a := range n.args {
+			v, err := a.eval(ec, depth+1)
+			if err != nil {
+				return ir.Null(), err
+			}
+			switch v.Kind {
+			case ir.KindNull:
+				continue
+			case ir.KindString:
+				if b.Len()+len(v.Str) > ir.MaxScalarStringBytes {
+					return ir.Null(), fmt.Errorf("%w: concat() exceeds max string size", ErrEval)
+				}
+				b.WriteString(v.Str)
+			case ir.KindNumber:
+				ns := v.Num.String()
+				if b.Len()+len(ns) > ir.MaxScalarStringBytes {
+					return ir.Null(), fmt.Errorf("%w: concat() exceeds max string size", ErrEval)
+				}
+				b.WriteString(ns)
+			default:
+				return ir.Null(), fmt.Errorf("%w: concat() unsupported kind %s", ErrEval, v.Kind)
+			}
+		}
+		return ir.String(b.String()), nil
+	case "join_key":
+		var b strings.Builder
+		for i, a := range n.args {
+			v, err := a.eval(ec, depth+1)
+			if err != nil {
+				return ir.Null(), err
+			}
+			var s string
+			switch v.Kind {
+			case ir.KindNull:
+				return ir.Null(), nil
+			case ir.KindString:
+				s = v.Str
+			case ir.KindNumber:
+				s = v.Num.String()
+			default:
+				return ir.Null(), fmt.Errorf("%w: join_key() unsupported kind %s", ErrEval, v.Kind)
+			}
+			if strings.TrimSpace(s) == "" {
+				return ir.Null(), nil
+			}
+			part := strconv.Itoa(len(s)) + ":" + s
+			if i > 0 {
+				part = "|" + part
+			}
+			if b.Len()+len(part) > ir.MaxScalarStringBytes {
+				return ir.Null(), fmt.Errorf("%w: join_key() exceeds max string size", ErrEval)
+			}
+			b.WriteString(part)
+		}
+		return ir.String(b.String()), nil
 	default:
 		return ir.Null(), fmt.Errorf("%w: unknown function %q", ErrInvalidExpr, n.name)
 	}
@@ -999,11 +1110,15 @@ func validateCallArity(name string, n int) error {
 		if n != 1 {
 			return fmt.Errorf("%w: %s() expects 1 argument, got %d", ErrInvalidExpr, name, n)
 		}
-	case "min", "max", "coalesce":
+	case "min", "max", "coalesce", "concat":
 		if n < 1 || n > 16 {
 			return fmt.Errorf("%w: %s() expects 1..16 arguments, got %d", ErrInvalidExpr, name, n)
 		}
-	case "dec_add", "dec_sub", "dec_mul", "contains", "starts_with", "ends_with":
+	case "join_key":
+		if n < 2 || n > 16 {
+			return fmt.Errorf("%w: join_key() expects 2..16 arguments, got %d", ErrInvalidExpr, n)
+		}
+	case "dec_add", "dec_sub", "dec_mul", "dec_eq", "dec_cmp", "contains", "starts_with", "ends_with":
 		if n != 2 {
 			return fmt.Errorf("%w: %s() expects 2 arguments, got %d", ErrInvalidExpr, name, n)
 		}
@@ -1042,6 +1157,213 @@ func collectIdents(n node, seen map[string]bool, out *[]string) {
 			collectIdents(a, seen, out)
 		}
 	}
+}
+
+func collectPaths(n node, out *[]jsonpath.CompiledPath) {
+	switch x := n.(type) {
+	case *pathNode:
+		*out = append(*out, x.compiled)
+	case *notNode:
+		collectPaths(x.inner, out)
+	case *chainLogicNode:
+		for _, t := range x.terms {
+			collectPaths(t, out)
+		}
+	case *cmpNode:
+		collectPaths(x.left, out)
+		collectPaths(x.right, out)
+	case *callNode:
+		for _, a := range x.args {
+			collectPaths(a, out)
+		}
+	}
+}
+
+func isRatCallName(name string) bool {
+	switch name {
+	case "sum", "min", "max", "abs", "dec_abs", "dec_add", "dec_sub", "dec_mul":
+		return true
+	}
+	return false
+}
+
+// evalOperandForCmp evaluates one side of a comparison while keeping exact *big.Rat
+// precision across arithmetic AST nodes and preserving null/string distinction.
+func evalOperandForCmp(n node, ec EvalContext, depth int, isEq bool) (rat *big.Rat, val ir.Value, isNull bool, isNum bool, err error) {
+	if cn, ok := n.(*callNode); ok && isRatCallName(cn.name) {
+		r, nullRes, err := evalRatAllowNull(cn, ec, depth)
+		if err != nil {
+			return nil, ir.Null(), false, false, err
+		}
+		if nullRes {
+			return nil, ir.Null(), true, true, nil
+		}
+		return r, ir.Null(), false, true, nil
+	}
+	v, _, err := evalExprNode(n, ec, depth)
+	if err != nil {
+		return nil, ir.Null(), false, false, err
+	}
+	if v.Kind == ir.KindNull {
+		return nil, v, true, false, nil
+	}
+	if v.Kind == ir.KindNumber {
+		r, err := decimal.Parse(v.Num)
+		if err != nil {
+			return nil, ir.Null(), false, false, err
+		}
+		return r, v, false, true, nil
+	}
+	if !isEq && v.Kind == ir.KindString {
+		// Defer toRat failure until after cmpNode checks whether either side is null.
+		return nil, v, false, false, nil
+	}
+	return nil, v, false, false, nil
+}
+
+func evalRatAllowNull(n node, ec EvalContext, depth int) (*big.Rat, bool, error) {
+	if depth >= MaxCallDepth {
+		return nil, false, fmt.Errorf("%w: max expression depth exceeded", ErrEval)
+	}
+	if cn, ok := n.(*callNode); ok && isRatCallName(cn.name) {
+		if err := ec.Budget.Step(); err != nil {
+			return nil, false, err
+		}
+		switch cn.name {
+		case "sum":
+			r, err := evalSumRat(cn.args[0], ec, depth+1)
+			return r, false, err
+		case "min", "max":
+			return evalMinMaxRat(cn.name, cn.args, ec, depth+1)
+		case "abs", "dec_abs":
+			r, isNull, err := evalRat(cn.args[0], ec, depth+1)
+			if err != nil {
+				return nil, false, fmt.Errorf("%w: %s(): %v", ErrEval, cn.name, err)
+			}
+			if isNull {
+				return nil, false, fmt.Errorf("%w: %s(): expected decimal or number, got null", ErrEval, cn.name)
+			}
+			return new(big.Rat).Abs(r), false, nil
+		case "dec_add", "dec_sub", "dec_mul":
+			r, err := evalArithRat(cn.name, cn.args[0], cn.args[1], ec, depth+1)
+			return r, false, err
+		}
+	}
+	v, _, err := evalExprNode(n, ec, depth)
+	if err != nil {
+		return nil, false, err
+	}
+	if v.Kind == ir.KindNull {
+		return nil, true, nil
+	}
+	r, err := toRat(v)
+	if err != nil {
+		return nil, false, err
+	}
+	return r, false, nil
+}
+
+func evalRat(n node, ec EvalContext, depth int) (*big.Rat, bool, error) {
+	return evalRatAllowNull(n, ec, depth)
+}
+
+func evalSumRat(arg node, ec EvalContext, depth int) (*big.Rat, error) {
+	items, err := evalArgSequence(arg, ec, depth)
+	if err != nil {
+		return nil, err
+	}
+	acc := new(big.Rat)
+	for _, it := range items {
+		if it.Kind == ir.KindNull {
+			continue
+		}
+		r, err := toRat(it)
+		if err != nil {
+			return nil, fmt.Errorf("%w: sum() element %v", ErrEval, err)
+		}
+		acc.Add(acc, r)
+		if err := decimal.ValidateRat(acc); err != nil {
+			return nil, err
+		}
+	}
+	return acc, nil
+}
+
+func evalMinMaxRat(name string, args []node, ec EvalContext, depth int) (*big.Rat, bool, error) {
+	if len(args) == 1 {
+		if cn, ok := args[0].(*callNode); ok && isRatCallName(cn.name) {
+			r, isNull, err := evalRatAllowNull(cn, ec, depth)
+			return r, isNull, err
+		}
+		vals, err := evalArgSequence(args[0], ec, depth)
+		if err != nil {
+			return nil, false, err
+		}
+		var best *big.Rat
+		for _, it := range vals {
+			if it.Kind == ir.KindNull {
+				continue
+			}
+			r, err := toRat(it)
+			if err != nil {
+				return nil, false, fmt.Errorf("%w: %s() element %v", ErrEval, name, err)
+			}
+			if best == nil || (name == "min" && r.Cmp(best) < 0) || (name == "max" && r.Cmp(best) > 0) {
+				best = r
+			}
+		}
+		if best == nil {
+			return nil, true, nil
+		}
+		return best, false, nil
+	}
+	var best *big.Rat
+	for _, a := range args {
+		r, isNull, err := evalRatAllowNull(a, ec, depth)
+		if err != nil {
+			return nil, false, fmt.Errorf("%w: %s() element %v", ErrEval, name, err)
+		}
+		if isNull {
+			continue
+		}
+		if best == nil || (name == "min" && r.Cmp(best) < 0) || (name == "max" && r.Cmp(best) > 0) {
+			best = r
+		}
+	}
+	if best == nil {
+		return nil, true, nil
+	}
+	return best, false, nil
+}
+
+func evalArithRat(op string, left, right node, ec EvalContext, depth int) (*big.Rat, error) {
+	ar, aNull, err := evalRat(left, ec, depth)
+	if err != nil {
+		return nil, err
+	}
+	if aNull {
+		return nil, fmt.Errorf("%w: expected decimal or number, got null", ErrEval)
+	}
+	br, bNull, err := evalRat(right, ec, depth)
+	if err != nil {
+		return nil, err
+	}
+	if bNull {
+		return nil, fmt.Errorf("%w: expected decimal or number, got null", ErrEval)
+	}
+	var out *big.Rat
+	switch op {
+	case "dec_add":
+		out = decimal.Add(ar, br)
+	case "dec_sub":
+		out = decimal.Sub(ar, br)
+	case "dec_mul":
+		out = decimal.Mul(ar, br)
+	}
+	if err := decimal.ValidateRat(out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func truthy(v ir.Value) bool {
@@ -1092,11 +1414,21 @@ func toInt(v ir.Value) (int, error) {
 func compareValues(op tokKind, lv, rv ir.Value) (bool, error) {
 	if op == tokEq || op == tokNeq {
 		eq := ir.Equal(lv, rv)
-		// Allow exact decimal equality when comparing KindNumber to a numeric string literal like "0.05".
-		if !eq && ((lv.Kind == ir.KindNumber && rv.Kind == ir.KindString) || (lv.Kind == ir.KindString && rv.Kind == ir.KindNumber)) {
-			if lr, err1 := toRat(lv); err1 == nil {
-				if rr, err2 := toRat(rv); err2 == nil {
-					eq = lr.Cmp(rr) == 0
+		// Allow exact decimal equality ONLY when comparing KindNumber to a strict canonical RFC 8259 number string.
+		if !eq && lv.Kind == ir.KindNumber && rv.Kind == ir.KindString {
+			if decimal.ValidateJSONNumber(rv.Str) == nil {
+				if lr, err1 := toRat(lv); err1 == nil {
+					if rr, err2 := decimal.Parse(rv.Str); err2 == nil {
+						eq = lr.Cmp(rr) == 0
+					}
+				}
+			}
+		} else if !eq && lv.Kind == ir.KindString && rv.Kind == ir.KindNumber {
+			if decimal.ValidateJSONNumber(lv.Str) == nil {
+				if lr, err1 := decimal.Parse(lv.Str); err1 == nil {
+					if rr, err2 := toRat(rv); err2 == nil {
+						eq = lr.Cmp(rr) == 0
+					}
 				}
 			}
 		}

@@ -14,7 +14,10 @@ import (
 	"github.com/dnoe/joinlint/pkg/spec"
 )
 
-var Version = "0.1.0"
+var (
+	Version = "dev"
+	Commit  = "none"
+)
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
@@ -55,9 +58,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, `joinlint v%s — Zero-Float Cross-Protocol Webhook Barrier Validator, Timeline Simulator & MCP Server
 
 Usage:
-  joinlint validate [--require-target-url] <barrier.yaml|json> [...]
+  joinlint validate [--plan sandbox|pro|scale|unlimited] [--require-target-url] [--json] <barrier.yaml|json> [...]
   joinlint key-test [--expect-equal] [--json] <barrier.yaml|json> <key1> [key2...]
-  joinlint sim      [--barrier <barrier.yaml>] [--json] <suite.yaml|json>
+  joinlint sim      [--barrier <barrier.yaml>] [--plan sandbox|pro|scale|unlimited] [--json] <suite.yaml|json>
   joinlint mcp
   joinlint version
 `, Version)
@@ -66,26 +69,61 @@ Usage:
 func runValidate(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	plan := fs.String("plan", "unlimited", "plan limits preset: sandbox, pro, scale, or unlimited")
 	requireTarget := fs.Bool("require-target-url", false, "require emit.target_url on every barrier")
+	asJSON := fs.Bool("json", false, "always emit structured JSON output to stdout (including on errors)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() < 1 {
-		fmt.Fprintln(stderr, "usage: joinlint validate [--require-target-url] <barrier.yaml|json> [...]")
+		fmt.Fprintln(stderr, "usage: joinlint validate [--plan sandbox|pro|scale|unlimited] [--require-target-url] [--json] <barrier.yaml|json> [...]")
 		return 2
 	}
-	lim := barrier.UnlimitedLimits(*requireTarget)
+	reqURL := *requireTarget
+	planName := strings.ToLower(strings.TrimSpace(*plan))
+	if planName != "" && planName != "unlimited" {
+		// Paid/sandbox plan checks target JoinHook production directly where target_url is required.
+		reqURL = true
+	}
+	lim, err := barrier.LimitsForPlan(planName, reqURL)
+	if err != nil {
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(map[string]any{"valid": false, "error": err.Error()})
+		} else {
+			fmt.Fprintf(stderr, "INVALID plan: %v\n", err)
+		}
+		return 2
+	}
 	var results []map[string]any
+	allValid := true
 	for _, p := range fs.Args() {
 		raw, err := os.ReadFile(p)
 		if err != nil {
-			fmt.Fprintf(stderr, "read %s: %v\n", p, err)
-			return 1
+			allValid = false
+			if !*asJSON {
+				fmt.Fprintf(stderr, "read %s: %v\n", p, err)
+			}
+			results = append(results, map[string]any{
+				"file":  p,
+				"valid": false,
+				"error": err.Error(),
+			})
+			continue
 		}
 		cb, err := barrier.Compile(raw, lim)
 		if err != nil {
-			fmt.Fprintf(stderr, "INVALID (%s): %v\n", p, err)
-			return 1
+			allValid = false
+			if !*asJSON {
+				fmt.Fprintf(stderr, "INVALID (%s): %v\n", p, err)
+			}
+			results = append(results, map[string]any{
+				"file":  p,
+				"valid": false,
+				"error": err.Error(),
+			})
+			continue
 		}
 		results = append(results, map[string]any{
 			"file":            p,
@@ -102,7 +140,10 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	if len(results) == 1 {
 		_ = enc.Encode(results[0])
 	} else {
-		_ = enc.Encode(map[string]any{"valid": true, "barriers": results})
+		_ = enc.Encode(map[string]any{"valid": allValid, "barriers": results})
+	}
+	if !allValid {
+		return 1
 	}
 	return 0
 }
@@ -182,44 +223,57 @@ func runSim(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("sim", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	barrierPath := fs.String("barrier", "", "optional path to barrier spec overriding suite.barrier / suite.barrier_file")
+	plan := fs.String("plan", "unlimited", "plan limits preset: sandbox, pro, scale, or unlimited")
 	asJSON := fs.Bool("json", false, "output structured JSON simulation report")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	emitErr := func(code int, msg string) int {
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(map[string]any{"passed": false, "error": msg})
+		} else {
+			fmt.Fprintln(stderr, msg)
+		}
+		return code
+	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "usage: joinlint sim [--barrier <barrier.yaml>] [--json] <suite.yaml|json>")
-		return 2
+		return emitErr(2, "usage: joinlint sim [--barrier <barrier.yaml>] [--plan sandbox|pro|scale|unlimited] [--json] <suite.yaml|json>")
+	}
+	lim, err := barrier.LimitsForPlan(*plan, false)
+	if err != nil {
+		return emitErr(2, fmt.Sprintf("INVALID plan: %v", err))
 	}
 	suitePath := fs.Arg(0)
 	suiteRaw, err := os.ReadFile(suitePath)
 	if err != nil {
-		fmt.Fprintf(stderr, "read suite %s: %v\n", suitePath, err)
-		return 1
+		return emitErr(1, fmt.Sprintf("read suite %s: %v", suitePath, err))
 	}
 
 	var barrierBytes []byte
 	if strings.TrimSpace(*barrierPath) != "" {
 		barrierBytes, err = os.ReadFile(*barrierPath)
 		if err != nil {
-			fmt.Fprintf(stderr, "read barrier %s: %v\n", *barrierPath, err)
-			return 1
+			return emitErr(1, fmt.Sprintf("read barrier %s: %v", *barrierPath, err))
 		}
 	} else {
 		canonSuite, err := spec.NormalizeToJSON(suiteRaw)
 		if err != nil {
-			fmt.Fprintf(stderr, "parse suite: %v\n", err)
-			return 1
+			return emitErr(1, fmt.Sprintf("parse suite: %v", err))
 		}
 		suiteVal, err := ir.DecodeJSON(canonSuite)
 		if err != nil || suiteVal.Kind != ir.KindObject {
-			fmt.Fprintf(stderr, "invalid suite object\n")
-			return 1
+			return emitErr(1, "invalid suite object")
 		}
-		if bv, ok := suiteVal.Get("barrier"); ok {
-			barrierBytes, err = ir.EncodeJSON(bv, false)
-			if err != nil {
-				fmt.Fprintf(stderr, "encode embedded barrier: %v\n", err)
-				return 1
+		if bv, ok := suiteVal.Get("barrier"); ok && bv.Kind != ir.KindNull {
+			if bv.Kind == ir.KindString {
+				barrierBytes = []byte(bv.Str)
+			} else {
+				barrierBytes, err = ir.EncodeJSON(bv, false)
+				if err != nil {
+					return emitErr(1, fmt.Sprintf("encode embedded barrier: %v", err))
+				}
 			}
 		} else if bf, ok := suiteVal.Get("barrier_file"); ok && bf.Kind == ir.KindString {
 			rel := strings.TrimSpace(bf.Str)
@@ -228,19 +282,16 @@ func runSim(args []string, stdout, stderr io.Writer) int {
 			}
 			barrierBytes, err = os.ReadFile(rel)
 			if err != nil {
-				fmt.Fprintf(stderr, "read barrier_file %s: %v\n", rel, err)
-				return 1
+				return emitErr(1, fmt.Sprintf("read barrier_file %s: %v", rel, err))
 			}
 		} else {
-			fmt.Fprintln(stderr, "suite must include barrier, barrier_file, or --barrier")
-			return 2
+			return emitErr(2, "suite must include barrier, barrier_file, or --barrier")
 		}
 	}
 
-	rep, err := barrier.SimulateTimeline(barrierBytes, suiteRaw, barrier.UnlimitedLimits(false))
+	rep, err := barrier.SimulateTimeline(barrierBytes, suiteRaw, lim)
 	if err != nil {
-		fmt.Fprintf(stderr, "SIM ERROR: %v\n", err)
-		return 1
+		return emitErr(1, fmt.Sprintf("SIM ERROR: %v", err))
 	}
 	if *asJSON {
 		enc := json.NewEncoder(stdout)

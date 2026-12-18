@@ -8,12 +8,16 @@ branding:
 
 inputs:
   files:
-    description: "Barrier or simulation suite file paths or globs to run."
+    description: "Newline- or space-separated barrier or simulation suite file paths or globs."
     required: true
   command:
     description: "Subcommand to run: 'validate' or 'sim'."
     required: false
     default: "validate"
+  plan:
+    description: "Optional JoinHook plan limits preset: 'sandbox', 'pro', 'scale', or 'unlimited'."
+    required: false
+    default: "unlimited"
   require-target-url:
     description: "Require emit.target_url when command is validate."
     required: false
@@ -23,29 +27,215 @@ inputs:
     required: false
     default: ""
   version:
-    description: "Release tag, 'latest', or 'source'."
+    description: "Release tag to download (e.g. 'v0.1.1'), 'latest', or 'source' (build from action repo with Go 1.25)."
     required: false
     default: "latest"
+
+outputs:
+  checked:
+    description: "Total number of files checked."
+    value: ${{ steps.run.outputs.checked }}
+  failed:
+    description: "Number of files that failed validation or simulation."
+    value: ${{ steps.run.outputs.failed }}
 
 runs:
   using: "composite"
   steps:
-    - name: Run joinlint
+    - name: Set up Go (when version is source)
+      if: inputs.version == 'source'
+      uses: actions/setup-go@v5
+      with:
+        go-version: "1.25"
+
+    - name: Install joinlint binary
+      id: install
       shell: bash
       env:
-        INPUT_FILES: ${{ inputs.files }}
-        INPUT_COMMAND: ${{ inputs.command }}
-        INPUT_REQUIRE_TARGET_URL: ${{ inputs.require-target-url }}
-        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+        INPUT_VERSION: ${{ inputs.version }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        BIN="${RUNNER_TEMP:-/tmp}/joinlint"
-        (cd "$ACTION_PATH" && go build -o "$BIN" ./cmd/joinlint)
-        args=("$INPUT_COMMAND")
-        if [ "$INPUT_COMMAND" = "validate" ] && [ "$INPUT_REQUIRE_TARGET_URL" = "true" ]; then
-          args+=("--require-target-url")
+        WORK_DIR="${RUNNER_TEMP:-/tmp}/joinlint-action"
+        mkdir -p "$WORK_DIR"
+        BIN="$WORK_DIR/joinlint"
+
+        if [ "$INPUT_VERSION" = "source" ]; then
+          (cd "$ACTION_PATH" && go build -o "$BIN" ./cmd/joinlint)
+          echo "bin=$BIN" >> "$GITHUB_OUTPUT"
+          exit 0
         fi
-        for f in $INPUT_FILES; do
-          "$BIN" "${args[@]}" $INPUT_EXTRA_ARGS "$f"
-        done
+
+        OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+        case "$OS" in
+          linux|darwin) ;;
+          *) echo "::error::Unsupported OS: $OS" >&2; exit 1 ;;
+        esac
+
+        RAW_ARCH="$(uname -m)"
+        case "$RAW_ARCH" in
+          x86_64|amd64) ARCH="amd64" ;;
+          aarch64|arm64) ARCH="arm64" ;;
+          *) echo "::error::Unsupported architecture: $RAW_ARCH" >&2; exit 1 ;;
+        esac
+
+        if [ "$INPUT_VERSION" = "latest" ]; then
+          EFFECTIVE_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/dnoe/joinlint/releases/latest")"
+          TAG="${EFFECTIVE_URL##*/}"
+          if [ -z "$TAG" ] || [ "$TAG" = "releases" ] || [ "$TAG" = "latest" ]; then
+            echo "::error::Could not resolve latest release tag for dnoe/joinlint (got: $EFFECTIVE_URL)" >&2
+            exit 1
+          fi
+        else
+          TAG="$INPUT_VERSION"
+          [[ "$TAG" == v* ]] || TAG="v$TAG"
+        fi
+
+        VER="${TAG#v}"
+        ARCHIVE="joinlint_${VER}_${OS}_${ARCH}.tar.gz"
+        BASE_URL="https://github.com/dnoe/joinlint/releases/download/${TAG}"
+
+        curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "$WORK_DIR/$ARCHIVE"
+        curl -fsSL "${BASE_URL}/checksums.txt" -o "$WORK_DIR/checksums.txt"
+
+        EXPECTED="$(grep -E "[[:space:]](\./)?${ARCHIVE}$" "$WORK_DIR/checksums.txt" | awk '{print $1}' | head -n1)"
+        if [ -z "$EXPECTED" ]; then
+          echo "::error::Checksum entry for ${ARCHIVE} not found in checksums.txt" >&2
+          exit 1
+        fi
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL="$(sha256sum "$WORK_DIR/$ARCHIVE" | awk '{print $1}')"
+        else
+          ACTUAL="$(shasum -a 256 "$WORK_DIR/$ARCHIVE" | awk '{print $1}')"
+        fi
+
+        if [ "$ACTUAL" != "$EXPECTED" ]; then
+          echo "::error::SHA256 mismatch for ${ARCHIVE}: expected ${EXPECTED}, got ${ACTUAL}" >&2
+          exit 1
+        fi
+
+        tar -xzf "$WORK_DIR/$ARCHIVE" -C "$WORK_DIR" joinlint
+        chmod +x "$BIN"
+        echo "bin=$BIN" >> "$GITHUB_OUTPUT"
+
+    - name: Run joinlint offline
+      id: run
+      shell: bash
+      env:
+        TOOL_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_PLAN: ${{ inputs.plan }}
+        INPUT_REQUIRE_TARGET_URL: ${{ inputs.require-target-url }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+      run: |
+        python3 - <<'PY'
+        import glob
+        import json
+        import os
+        import shlex
+        import subprocess
+        import sys
+
+        tool_bin = os.environ["TOOL_BIN"]
+        raw_files = os.environ.get("INPUT_FILES", "")
+        subcmd = os.environ.get("INPUT_COMMAND", "validate").strip()
+        plan = os.environ.get("INPUT_PLAN", "unlimited").strip()
+        req_url = os.environ.get("INPUT_REQUIRE_TARGET_URL", "false").strip().lower() == "true"
+        extra_args_raw = os.environ.get("INPUT_EXTRA_ARGS", "").strip()
+        extra_args = shlex.split(extra_args_raw) if extra_args_raw else []
+
+        def escape_annotation(msg: str) -> str:
+            return msg.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+        def escape_md(cell: str) -> str:
+            return cell.replace("|", "\\|").replace("\r", "").replace("\n", " ").strip()
+
+        tokens = []
+        for line in raw_files.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                tokens.extend(shlex.split(line))
+            except ValueError:
+                tokens.extend(line.split())
+
+        matched = []
+        seen = set()
+        for tok in tokens:
+            if os.path.isdir(tok):
+                for root, dirs, files in os.walk(tok):
+                    dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                    for fname in sorted(files):
+                        if fname.startswith("."):
+                            continue
+                        p = os.path.join(root, fname)
+                        if p not in seen:
+                            seen.add(p)
+                            matched.append(p)
+            elif any(ch in tok for ch in "*?["):
+                for p in sorted(glob.glob(tok, recursive=True)):
+                    if os.path.isfile(p) and p not in seen:
+                        seen.add(p)
+                        matched.append(p)
+            else:
+                if tok not in seen:
+                    seen.add(tok)
+                    matched.append(tok)
+
+        gh_output = os.environ.get("GITHUB_OUTPUT")
+        gh_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+
+        if not matched:
+            print("::error::No files matched input 'files'")
+            if gh_output:
+                with open(gh_output, "a", encoding="utf-8") as f:
+                    f.write("checked=0\nfailed=1\n")
+            sys.exit(1)
+
+        rows = []
+        failed = 0
+        for path in matched:
+            cmd = [tool_bin, subcmd, "--plan", plan, "--json"]
+            if subcmd == "validate" and req_url:
+                cmd.append("--require-target-url")
+            cmd.extend(extra_args)
+            cmd.append(path)
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            stdout = proc.stdout.strip()
+            stderr = proc.stderr.strip()
+
+            if proc.returncode == 0:
+                details = f"passed ({subcmd}, plan={plan})"
+                print(f"PASS {path}: {details}")
+                rows.append((path, "PASS", details))
+            else:
+                failed += 1
+                err_msg = ""
+                try:
+                    data = json.loads(stdout)
+                    err_msg = str(data.get("error", "")).strip()
+                except Exception:
+                    pass
+                if not err_msg:
+                    err_msg = stderr or stdout or f"exit code {proc.returncode}"
+                print(f"::error file={path}::{escape_annotation(err_msg)}")
+                rows.append((path, "FAIL", err_msg[:200]))
+
+        if gh_output:
+            with open(gh_output, "a", encoding="utf-8") as f:
+                f.write(f"checked={len(matched)}\nfailed={failed}\n")
+
+        if gh_summary:
+            with open(gh_summary, "a", encoding="utf-8") as f:
+                f.write("### joinlint Offline Summary\n\n")
+                f.write("| File | Status | Details |\n")
+                f.write("| --- | --- | --- |\n")
+                for path, status, details in rows:
+                    f.write(f"| `{escape_md(path)}` | {status} | {escape_md(details)} |\n")
+
+        if failed > 0:
+            sys.exit(1)
+        PY

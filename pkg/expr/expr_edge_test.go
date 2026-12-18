@@ -82,3 +82,75 @@ func TestExprAllBuiltinsChainsUTF8AndFalsyZero(t *testing.T) {
 		t.Fatalf("expected ErrEval on small budget, got %v", err)
 	}
 }
+
+func TestExprExactDecimalCompositeKeyAndNullThreeValued(t *testing.T) {
+	doc, err := ir.DecodeJSON([]byte(`{
+		"invoice": {"grand_total": "1250.00", "vendor": "ab", "id": "c"},
+		"po": {"total_amount": "1250.0000", "num": 7, "vendor": "a", "id": "bc"},
+		"high_a": "1250.0500000000000000004",
+		"high_b": "1250.00",
+		"missing_bool": false
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ec := EvalContext{
+		Scope: jsonpath.Scope{
+			Current: doc,
+			Root:    doc,
+			Vars:    map[string]ir.Value{"slots": doc},
+		},
+		SlotReady: map[string]bool{"po": true},
+		Budget:    &EvalBudget{MaxNodes: 10000},
+	}
+
+	checks := []struct {
+		src  string
+		want bool
+	}{
+		// NIT-908: dec_eq handles cross-scale string decimals; == keeps non-canonical "007" != 7
+		{`dec_eq($.invoice.grand_total, $.po.total_amount)`, true},
+		{`dec_cmp($.invoice.grand_total, $.po.total_amount) == 0`, true},
+		{`dec_cmp("10.00", "2.5") == 1`, true},
+		{`"007" == $.po.num`, false},
+		{`"7" == $.po.num`, true},
+		// NIT-908: >18 decimal precision preserved across nested arithmetic ops
+		{`abs(dec_sub($.high_a, $.high_b)) <= "0.05"`, false},
+		{`abs(dec_sub($.high_a, $.high_b)) > "0.05"`, true},
+		{`dec_mul("0.0000000000000000001", "2") == "0.0000000000000000002"`, true},
+		// NIT-905: negated null relational comparisons never evaluate to true
+		{`!($.invoice.missing_qty > 10)`, false},
+		{`!(sum($.missing_arr[*].qty) < 10)`, false}, // sum of missing is 0; 0 < 10 is true, !true is false
+		{`!($.invoice.missing_qty >= $.po.num)`, false},
+		{`$.invoice.missing_qty >= $.po.num`, false},
+		{`!($.invoice.missing_qty == null)`, false},
+		{`!$.missing_bool`, true},
+		{`!$.absent_field`, true},
+		// NIT-907: join_key unambiguous encoding and concat
+		{`join_key($.invoice.vendor, $.invoice.id) != join_key($.po.vendor, $.po.id)`, true},
+		{`join_key($.invoice.vendor, $.invoice.missing) == null`, true},
+		{`concat($.po.vendor, "-", $.po.id) == "a-bc"`, true},
+	}
+	for _, tc := range checks {
+		prog, err := Compile(tc.src)
+		if err != nil {
+			t.Fatalf("Compile(%q): %v", tc.src, err)
+		}
+		got, err := prog.EvaluateBool(ec)
+		if err != nil {
+			t.Fatalf("EvaluateBool(%q): %v", tc.src, err)
+		}
+		if got != tc.want {
+			t.Fatalf("EvaluateBool(%q) = %v, want %v", tc.src, got, tc.want)
+		}
+	}
+
+	// Verify Program.Paths() collects all paths
+	prog, err := Compile(`abs(dec_sub($slots.invoice.grand_total, $meta.po.first_at)) <= 10`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prog.Paths()) != 2 {
+		t.Fatalf("expected 2 Paths(), got %d", len(prog.Paths()))
+	}
+}

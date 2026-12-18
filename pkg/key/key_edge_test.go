@@ -43,4 +43,25 @@ func TestKeyAllOpsAndErrorSentinels(t *testing.T) {
 	if _, err := Compile([]any{map[string]any{"regex_extract": "[unclosed"}}); !errors.Is(err, ErrInvalidNormalizeSpec) {
 		t.Fatalf("expected ErrInvalidNormalizeSpec for bad regex, got %v", err)
 	}
+
+	// NIT-907: Reject all ASCII control bytes (0x00..0x1f and 0x7f) with ErrInvalidKey
+	for _, ctl := range []string{"po\x001", "po\x011", "po\x071", "po\x091", "po\x1b1", "po\x7f1", "po\r1", "po\n1"} {
+		if _, err := normSuffix.Normalize(ctl); !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("expected ErrInvalidKey for control key %q, got %v", ctl, err)
+		}
+	}
+
+	// NIT-907: Alternation regex_extract must select first non-empty capture group
+	altNorm, err := Compile([]any{
+		map[string]any{"regex_extract": `^(?:PO-([0-9]+)|ORD#([0-9]+))$`},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := altNorm.Normalize("PO-4821"); err != nil || got != "4821" {
+		t.Fatalf("alt group 1 = (%q, %v), want 4821", got, err)
+	}
+	if got, err := altNorm.Normalize("ORD#9902"); err != nil || got != "9902" {
+		t.Fatalf("alt group 2 = (%q, %v), want 9902", got, err)
+	}
 }

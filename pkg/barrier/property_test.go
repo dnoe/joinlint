@@ -2,11 +2,14 @@ package barrier
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/dnoe/joinlint/pkg/ir"
 )
 
 func TestOneCentAndOneUnitBoundaryFaultSensitivity(t *testing.T) {
@@ -257,5 +260,165 @@ emit:
 	// Ensure ComputeSLADeadlines + TTL interaction: TTL beats SLA beyond TTL
 	if !strings.Contains(string(firstRun), "early_close") {
 		t.Fatalf("expected early_close in timer output")
+	}
+
+	// 3. NIT-903: Retrying the SAME late arrival returns deduped; two distinct late arrivals in same second have distinct X-Hook-Dedupe-Key
+	engLate := NewMemoryEngine(cb, "bar_late_dedupe")
+	_, _, _, _, _, _, _ = engLate.Ingest(t0, "po", nil, []byte(`{"order_id":"PO-55","total_amount":"10.00","total_qty":1}`))
+	_ = engLate.AdvanceTime(t0 + cb.TTLSec)
+	hLate1 := http.Header{"X-Hook-Dedupe-Key": []string{"late-asn-1"}}
+	hLate2 := http.Header{"X-Hook-Dedupe-Key": []string{"late-asn-2"}}
+	st1, _, _, _, _, ems1, err := engLate.Ingest(t0+cb.TTLSec+5, "asn", hLate1, []byte(`{"prf01_po_number":"55","total_qty":1}`))
+	if err != nil || st1 != "late_arrival" || len(ems1) != 1 {
+		t.Fatalf("first late arrival failed: st=%s ems=%d err=%v", st1, len(ems1), err)
+	}
+	// Retry exact same late arrival -> deduped, 0 emissions
+	stDup, _, dedDup, _, _, emsDup, err := engLate.Ingest(t0+cb.TTLSec+6, "asn", hLate1, []byte(`{"prf01_po_number":"55","total_qty":1}`))
+	if err != nil || stDup != "deduped" || !dedDup || len(emsDup) != 0 {
+		t.Fatalf("late arrival retry expected deduped/true/0, got st=%s ded=%v ems=%d err=%v", stDup, dedDup, len(emsDup), err)
+	}
+	// Second distinct late arrival in SAME second -> distinct X-Hook-Dedupe-Key
+	st2, _, _, _, _, ems2, err := engLate.Ingest(t0+cb.TTLSec+5, "asn", hLate2, []byte(`{"prf01_po_number":"55","total_qty":2}`))
+	if err != nil || st2 != "late_arrival" || len(ems2) != 1 {
+		t.Fatalf("second late arrival failed: st=%s ems=%d err=%v", st2, len(ems2), err)
+	}
+	if ems1[0].Headers["X-Hook-Dedupe-Key"] == ems2[0].Headers["X-Hook-Dedupe-Key"] {
+		t.Fatalf("same-second distinct late arrivals collided on X-Hook-Dedupe-Key: %s", ems1[0].Headers["X-Hook-Dedupe-Key"])
+	}
+}
+
+func TestMultiPassReadyWhenSiblingMetaAndStrictValidation(t *testing.T) {
+	// NIT-904: asn.ready_when depends on $meta.po.ready and invoice.ready_when depends on $meta.asn.ready
+	specChain := `version: 1
+name: chain-ready
+ttl: 120s
+slots:
+  invoice:
+    required: true
+    ready_when: "$meta.invoice.count >= 1 && $meta.asn.ready"
+    key_expr: $.id
+  asn:
+    required: true
+    ready_when: "$meta.asn.count >= 1 && $meta.po.ready"
+    key_expr: $.id
+  po:
+    required: true
+    key_expr: $.id
+quorum: "po && asn && invoice"
+emit:
+  target_url: https://example.com/ok
+  tombstone_ttl: 60s
+`
+	cb, err := Compile([]byte(specChain), UnlimitedLimits(true))
+	if err != nil {
+		t.Fatalf("Compile chain-ready: %v", err)
+	}
+	// Test all 6 permutations of (invoice, asn, po)
+	orderings := [][]string{
+		{"po", "asn", "invoice"},
+		{"po", "invoice", "asn"},
+		{"asn", "po", "invoice"},
+		{"asn", "invoice", "po"},
+		{"invoice", "po", "asn"},
+		{"invoice", "asn", "po"},
+	}
+	for oi, ord := range orderings {
+		eng := NewMemoryEngine(cb, "bar_chain")
+		for i, slot := range ord {
+			st, _, _, _, outc, ems, err := eng.Ingest(BaseSimEpoch+int64(i), slot, nil, []byte(`{"id":"CHAIN-1"}`))
+			if err != nil {
+				t.Fatalf("ordering %d (%v) step %s err: %v", oi, ord, slot, err)
+			}
+			if i < 2 && (st != "accepted" || len(ems) != 0) {
+				t.Fatalf("ordering %d (%v) emitted early at step %s: %s", oi, ord, slot, st)
+			}
+			if i == 2 && (st != "quorum_emitted" || outc != "matched" || len(ems) != 1) {
+				t.Fatalf("ordering %d (%v) failed to emit at final step %s: st=%s outc=%s ems=%d", oi, ord, slot, st, outc, len(ems))
+			}
+		}
+	}
+
+	// NIT-905: Reject unknown keys, $slot typo, raw payload path in quorum, dead self-anchored SLA
+	badSpecs := []string{
+		`{"name":"unk","reconciles":[],"slots":{"a":{"required":true},"b":{"required":true}}}`,
+		`{"name":"badroot","slots":{"a":{"required":true},"b":{"required":true}},"reconcile":[{"id":"r","check":"$slot.a.x == $slot.b.x"}]}`,
+		`{"name":"badslot","slots":{"a":{"required":true},"b":{"required":true}},"reconcile":[{"id":"r","check":"$.typo.x == $.b.x"}]}`,
+		`{"name":"badquorum","slots":{"a":{"required":true},"b":{"required":true}},"quorum":"$.a && $.b"}`,
+		`{"name":"selfsla","slots":{"a":{"required":true,"cardinality":"one","sla_after":{"anchor":"a","timeout":"30s"}},"b":{"required":true}}}`,
+		`{"name":"badmeta","slots":{"a":{"required":true,"ready_when":"$meta.a.bogus == 1"},"b":{"required":true}}}`,
+	}
+	for _, s := range badSpecs {
+		if _, err := Compile([]byte(s), UnlimitedLimits(false)); err == nil {
+			t.Fatalf("expected Compile error for %s", s)
+		}
+	}
+
+	// NIT-907: Reject boolean key_expr and preserve raw whitespace symmetry before NormalizeKey
+	symSpec := `version: 1
+name: key-sym
+key:
+  normalize:
+    - strip_prefix: "PO-"
+slots:
+  a:
+    required: true
+    key_expr: $.k
+  b:
+    required: true
+    key_expr: $.flag
+emit:
+  target_url: https://example.com/ok
+`
+	cbSym, err := Compile([]byte(symSpec), UnlimitedLimits(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hKey := http.Header{"X-Hook-Correlation-Key": []string{" PO-1 "}}
+	emptyDoc, _ := ir.DecodeJSON([]byte(`{}`))
+	keyDoc, _ := ir.DecodeJSON([]byte(`{"k":" PO-1 "}`))
+	boolDoc, _ := ir.DecodeJSON([]byte(`{"flag":true}`))
+	rkHdr, err := cbSym.ExtractRawKey(hKey, emptyDoc, cbSym.SlotMap["a"])
+	if err != nil || rkHdr != " PO-1 " {
+		t.Fatalf("header raw key = (%q, %v), want raw untrimmed", rkHdr, err)
+	}
+	rkBody, err := cbSym.ExtractRawKey(nil, keyDoc, cbSym.SlotMap["a"])
+	if err != nil || rkBody != rkHdr {
+		t.Fatalf("body raw key = (%q, %v), want %q", rkBody, err, rkHdr)
+	}
+	if _, err := cbSym.ExtractRawKey(nil, boolDoc, cbSym.SlotMap["b"]); err == nil {
+		t.Fatalf("expected boolean key_expr rejection")
+	}
+
+	// NIT-906: SimulateTimelineContext enforces cancel, offset bounds, and step cap
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := SimulateTimelineContext(ctx, []byte(symSpec), []byte(`{"steps":[{"at":"0s","op":"tick"}]}`), UnlimitedLimits(false)); err == nil {
+		t.Fatalf("expected canceled context error")
+	}
+	if _, err := SimulateTimeline([]byte(symSpec), []byte(`{"steps":[{"at":"9223372036854775000s","op":"tick"}]}`), UnlimitedLimits(false)); err == nil {
+		t.Fatalf("expected offset cap error")
+	}
+	if _, err := SimulateTimeline([]byte(symSpec), []byte(`{"steps":[{"at":"0s","op":"tick","assert":{}}]}`), UnlimitedLimits(false)); err == nil {
+		t.Fatalf("expected unknown step key 'assert' rejection")
+	}
+	var manySteps []string
+	for i := 0; i < MaxSimSteps+1; i++ {
+		manySteps = append(manySteps, `{"op":"tick"}`)
+	}
+	if _, err := SimulateTimeline([]byte(symSpec), []byte(`{"steps":[`+strings.Join(manySteps, ",")+`]}`), UnlimitedLimits(false)); err == nil {
+		t.Fatalf("expected MaxSimSteps rejection")
+	}
+
+	// NIT-884: LimitsForPlan
+	sb, err := LimitsForPlan("sandbox", true)
+	if err != nil || sb.MaxTTLSec != 24*3600 || sb.MaxSlots != 3 || sb.AllowMany || sb.AllowReconcile {
+		t.Fatalf("unexpected sandbox limits: %+v err=%v", sb, err)
+	}
+	sc, err := LimitsForPlan("scale", true)
+	if err != nil || sc.MaxTTLSec != 60*24*3600 || sc.MaxSlots != 12 || !sc.AllowMany || !sc.AllowReconcile {
+		t.Fatalf("unexpected scale limits: %+v err=%v", sc, err)
+	}
+	if _, err := LimitsForPlan("bogus", true); err == nil {
+		t.Fatalf("expected error on unknown plan")
 	}
 }
