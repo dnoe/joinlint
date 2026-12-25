@@ -248,6 +248,9 @@ func (m *MemoryEngine) AdvanceTime(now int64) []SimEmission {
 		}
 	}
 	m.earliestNextDeadline = nextMinDL
+	if m.earliestTombstone > 0 && m.earliestTombstone <= now {
+		m.purgeExpiredTombstones(now)
+	}
 	return emitted
 }
 

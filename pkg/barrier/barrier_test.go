@@ -255,3 +255,55 @@ emit:
 		t.Fatalf("expected valid sandbox 2-slot watchdog spec, got error: %v", err)
 	}
 }
+
+func TestAdvanceTimePurgesNewlyExpiredTombstoneWithoutIntermediateTick(t *testing.T) {
+	specYAML := `version: 1
+name: short-ttl-tombstone
+ttl: 60s
+slots:
+  a:
+    required: true
+    key_expr: $.id
+  b:
+    required: true
+    key_expr: $.id
+emit:
+  target_url: https://example.com/ok
+  exception_url: https://example.com/exc
+  on_late_arrival: emit_exception
+  tombstone_ttl: 60s
+`
+	cb, err := Compile([]byte(specYAML), UnlimitedLimits(true))
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	eng := NewMemoryEngine(cb, "bar_tomb_01")
+
+	status, _, _, state, _, ems, err := eng.Ingest(1000, "a", nil, []byte(`{"id":"K1","seq":1}`))
+	if err != nil {
+		t.Fatalf("first Ingest failed: %v", err)
+	}
+	if status != "accepted" || state != "open" || len(ems) != 0 {
+		t.Fatalf("unexpected first ingest result: status=%q state=%q emissions=%d", status, state, len(ems))
+	}
+
+	// Jump straight past ttl (1060) + tombstone_ttl (60 -> 1120) with no intermediate ticks.
+	status, _, _, state, outcome, ems, err := eng.Ingest(1120, "a", nil, []byte(`{"id":"K1","seq":2}`))
+	if err != nil {
+		t.Fatalf("second Ingest failed: %v", err)
+	}
+	if len(ems) != 1 || ems[0].Outcome != "timeout" || ems[0].EmittedAt != 1060 {
+		t.Fatalf("expected 1 timeout emission at 1060, got %+v", ems)
+	}
+	if status != "accepted" || state != "open" || outcome != "" {
+		t.Fatalf("expected fresh open correlation after tombstone expiry, got status=%q state=%q outcome=%q", status, state, outcome)
+	}
+
+	_, have, missing, st, outc, found := eng.Status("K1")
+	if !found || st != "open" || outc != "" {
+		t.Fatalf("expected open status for fresh correlation, got found=%v state=%q outcome=%q", found, st, outc)
+	}
+	if len(have) != 1 || have[0] != "a" || len(missing) != 1 || missing[0] != "b" {
+		t.Fatalf("unexpected slots for fresh correlation: have=%v missing=%v", have, missing)
+	}
+}
